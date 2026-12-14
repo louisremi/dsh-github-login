@@ -1,0 +1,83 @@
+{
+  "name": "@louisremi/dsh-github-login",
+  "version": "0.1.0",
+  "description": "DeepSeek Harness plugin: sign in to dsh web with a Login with GitHub button for an allowlisted set of GitHub users, next to dsh's own token and remote login.",
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "github",
+    "github-app",
+    "login",
+    "oauth",
+    "pkce",
+    "sso"
+  ],
+  "license": "MIT",
+  "author": "louisremi",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/louisremi/dsh-github-login.git"
+  },
+  "bugs": {
+    "url": "https://github.com/louisremi/dsh-github-login/issues"
+  },
+  "homepage": "https://github.com/louisremi/dsh-github-login#readme",
+  "type": "module",
+  "exports": {
+    ".": "./dist/index.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./client": "./dist/client.js"
+  },
+  "files": [
+    "dist",
+    "src",
+    "cordis.patch.yml",
+    "locale",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && tsc -p tsconfig.client.json",
+    "check": "tsc -p tsconfig.json",
+    "format": "biome check --write .",
+    "lint": "biome check .",
+    "prepare": "npm run build",
+    "test": "node --test \"test/*.test.ts\"",
+    "test:e2e": "npm run build && node e2e/dsh.e2e.ts"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.2",
+    "@types/node": "26.6.5",
+    "typescript": "7.0.2"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.2.3-alpha.2"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings-general"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh": ">=0.2.3-alpha.2"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh": {
+      "optional": true
+    }
+  }
+}

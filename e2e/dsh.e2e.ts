@@ -1,0 +1,219 @@
+/**
+ * End-to-end check against a real `dsh web` (the dsh on PATH): boots it with
+ * this plugin and a loopback mock GitHub OAuth + API server, then walks the
+ * browser flow, native fallbacks, host fences, and logout.
+ *
+ *   npm run build && node e2e/dsh.e2e.ts
+ */
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { request } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { MockGitHub } from '../test/helpers.ts';
+
+const port = Number(process.env.E2E_PORT ?? 3192);
+const listenOrigin = `http://127.0.0.1:${port}`;
+const publicHost = 'dsh.test';
+const publicUrl = `https://${publicHost}`;
+const work = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'github-login-e2e-'));
+const home = join(work, 'home');
+mkdirSync(home);
+writeFileSync(join(work, 'secret'), 'client-secret\n');
+
+const patch = join(work, 'patch.yml');
+writeFileSync(
+  patch,
+  `- insert:\n    - id: github-login\n      name: '${resolve('dist/index.js')}'\n- id: webserver\n  name: '@deepseek-ai/dsh-host-webserver'\n  config:\n    host: '127.0.0.1'\n    port: ${port}\n`,
+);
+
+const github = await new MockGitHub().start();
+const child = spawn(
+  'dsh',
+  ['web', '--patch', patch, '--no-open', '--port', String(port), '--trusted-host', publicHost],
+  {
+    env: {
+      ...process.env,
+      DSH_HOME: home,
+      HOME: work,
+      DSH_TELEMETRY_DISABLED: '1',
+      DSH_GITHUB_AUTH_CLIENT_ID: github.clientId,
+      DSH_GITHUB_AUTH_CLIENT_SECRET_FILE: join(work, 'secret'),
+      DSH_GITHUB_AUTH_PUBLIC_URL: publicUrl,
+      DSH_GITHUB_AUTH_ALLOWED_USERS: 'OctoCat',
+      DSH_GITHUB_AUTH_WEB_URL: github.baseUrl,
+      DSH_GITHUB_AUTH_API_URL: github.baseUrl,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  },
+);
+
+let output = '';
+child.stdout.on('data', (d) => {
+  output += d;
+});
+child.stderr.on('data', (d) => {
+  output += d;
+});
+
+const nav = { host: publicHost, accept: 'text/html', 'sec-fetch-mode': 'navigate' };
+const crossSiteNav = {
+  ...nav,
+  'sec-fetch-site': 'cross-site',
+  'sec-fetch-dest': 'document',
+};
+
+interface Reply {
+  status: number;
+  headers: Record<string, string | string[] | undefined>;
+  text: () => Promise<string>;
+}
+
+// node:http rather than fetch: lets us set Host and browser Fetch-Metadata headers freely.
+const send = (path: string, headers: Record<string, string> = {}, method = 'GET'): Promise<Reply> =>
+  new Promise((done, fail) => {
+    const req = request(`${listenOrigin}${path}`, { method, headers }, (res) => {
+      let body = '';
+      res.on('data', (chunk) => {
+        body += chunk;
+      });
+      res.on('end', () =>
+        done({ status: res.statusCode ?? 0, headers: res.headers, text: async () => body }),
+      );
+    });
+    req.on('error', fail);
+    req.end();
+  });
+
+const location = (res: Reply) => String(res.headers.location ?? '');
+const pair = (res: Reply, name: string, except?: string) => {
+  const raw = res.headers['set-cookie'] ?? [];
+  return (Array.isArray(raw) ? raw : [raw])
+    .map((c) => c.split(';')[0] ?? '')
+    .find((c) => c.startsWith(name) && (except === undefined || !c.startsWith(except)));
+};
+
+try {
+  for (let i = 0; ; i++) {
+    if (output.includes('dsh web: http')) break;
+    if (child.exitCode !== null || i > 120) throw new Error(`dsh web did not start:\n${output}`);
+    await new Promise((r) => setTimeout(r, 500));
+  }
+
+  // Every plugin activates cleanly with no exact-route collision on "/".
+  assert.doesNotMatch(output, /did not activate|duplicate exact route/u);
+
+  // Status route reports enabled.
+  const statusRes = await send('/auth/github/status', { host: publicHost });
+  assert.equal(statusRes.status, 200);
+  assert.deepEqual(JSON.parse(await statusRes.text()), { enabled: true });
+
+  // Unauthenticated "/" on publicHost shows 401 with "Login with GitHub" button.
+  const signIn = await send('/', nav);
+  assert.equal(signIn.status, 401);
+  const signInHtml = await signIn.text();
+  assert.match(signInHtml, /Login with GitHub/u);
+  assert.match(signInHtml, /href="\/auth\/github\/login"/u);
+  assert.match(signInHtml, /href="\/\?login=native"/u);
+  const signInHead = await send('/', nav, 'HEAD');
+  assert.equal(signInHead.status, 401);
+  assert.equal(await signInHead.text(), '');
+
+  // Loopback 127.0.0.1 healthcheck returns 401 (dsh's native route).
+  const loopback = await send('/', { host: `127.0.0.1:${port}` });
+  assert.equal(loopback.status, 401);
+  assert.doesNotMatch(await loopback.text(), /Login with GitHub/u);
+
+  // "/?login=native" renders dsh's native pairing/token sign-in page.
+  const nativePage = await send('/?login=native', nav);
+  assert.equal(nativePage.status, 401);
+  assert.match(await nativePage.text(), /dsh-device-pairing/u);
+
+  // Launch-token login still works.
+  const launchUrlText = /dsh web: (\S+)/u.exec(output)?.[1] ?? '';
+  const launchUrl = new URL(launchUrlText);
+  const viaToken = await send(`/?token=${launchUrl.searchParams.get('token')}`, nav);
+  assert.equal(viaToken.status, 303);
+  assert.ok(pair(viaToken, 'dsh-auth-'));
+
+  // Full OAuth + PKCE flow with cross-site callback headers.
+  const login = await send('/auth/github/login', nav);
+  assert.equal(login.status, 302);
+  const state = pair(login, 'dsh-github-state=');
+  assert.ok(state, 'state cookie');
+  const callback = new URL(github.approve(location(login)));
+  const done = await send(`${callback.pathname}${callback.search}`, {
+    ...crossSiteNav,
+    cookie: state,
+  });
+  assert.equal(done.status, 303, await done.text());
+  assert.equal(location(done), '/');
+  assert.equal(pair(done, 'dsh-auth-'), undefined, 'launch token is never used');
+  const session = pair(done, 'dsh-github-', 'dsh-github-state=');
+  assert.ok(session, 'plugin session cookie');
+
+  // The real dsh accepts the session cookie on "/", "/api", and owner-gated routes.
+  const index = await send('/', { ...nav, cookie: session });
+  assert.equal(index.status, 200);
+  const html = await index.text();
+  assert.match(html, /<html/iu);
+  assert.doesNotMatch(html, /Login with GitHub/u);
+  assert.doesNotMatch(html, /dsh-device-pairing/u);
+
+  const api = await send('/api/download.file', { host: publicHost, cookie: session });
+  assert.notEqual(api.status, 401, 'dsh /api accepts the cookie');
+  assert.equal((await send('/api/download.file', { host: publicHost })).status, 401);
+
+  const owner = await send('/open-in-app/apps', { host: publicHost, cookie: session });
+  const ownerBody = await owner.text();
+  assert.equal(owner.status, 200, `owner-gated route: ${ownerBody}`);
+  assert.ok(Array.isArray(JSON.parse(ownerBody).apps));
+  assert.equal((await send('/open-in-app/apps', { host: publicHost })).status, 401);
+
+  // Non-allowlisted GitHub user gets 403 with no session cookie.
+  github.login = 'intruder';
+  const intruderLogin = await send('/auth/github/login', nav);
+  assert.equal(intruderLogin.status, 302);
+  const intruderState = pair(intruderLogin, 'dsh-github-state=');
+  assert.ok(intruderState);
+  const intruderCb = new URL(github.approve(location(intruderLogin)));
+  const intruderRes = await send(`${intruderCb.pathname}${intruderCb.search}`, {
+    ...crossSiteNav,
+    cookie: intruderState,
+  });
+  assert.equal(intruderRes.status, 403);
+  assert.equal(pair(intruderRes, 'dsh-github-', 'dsh-github-state='), undefined);
+  github.login = 'octocat';
+
+  // Undeclared Host gets 403 everywhere.
+  assert.equal((await send('/', { host: 'evil.test', accept: 'text/html' })).status, 403);
+  assert.equal((await send('/auth/github/login', { host: 'evil.test' })).status, 403);
+  assert.equal(
+    (
+      await send('/auth/github/callback?code=x&state=y', {
+        host: 'evil.test',
+        'sec-fetch-site': 'cross-site',
+        'sec-fetch-mode': 'navigate',
+      })
+    ).status,
+    403,
+  );
+
+  // Logout clears the session cookie and returns to the 401 GitHub login page.
+  const logout = await send('/auth/github/logout', { ...nav, cookie: session });
+  assert.equal(logout.status, 303);
+  assert.equal(location(logout), '/');
+  assert.equal(pair(logout, 'dsh-github-', 'dsh-github-state='), `${session.split('=')[0]}=`);
+  const afterLogout = await send('/', nav);
+  assert.equal(afterLogout.status, 401);
+  assert.match(await afterLogout.text(), /Login with GitHub/u);
+
+  console.log('e2e: ok');
+} catch (error) {
+  console.error(output);
+  throw error;
+} finally {
+  child.kill('SIGTERM');
+  await github.stop();
+}

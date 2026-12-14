@@ -1,0 +1,343 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { resolveConfig } from '../src/config.ts';
+import type {
+  AuthenticationProvider,
+  CredentialStore,
+  PeerAdmission,
+  PluginContext,
+  RouteHandler,
+  WebAdmission,
+  WebRequestHook,
+} from '../src/context.ts';
+import { apply } from '../src/index.ts';
+import { call, fakeCredentials, silentLogger } from './helpers.ts';
+
+const dir = mkdtempSync(join(tmpdir(), 'github-login-'));
+const secretFile = join(dir, 'secret');
+const emptySecretFile = join(dir, 'empty-secret');
+writeFileSync(secretFile, 'file-secret\n');
+writeFileSync(emptySecretFile, '   \n');
+
+const base = {
+  DSH_GITHUB_AUTH_CLIENT_ID: 'Iv1.test',
+  DSH_GITHUB_AUTH_CLIENT_SECRET_FILE: secretFile,
+  DSH_GITHUB_AUTH_PUBLIC_URL: 'https://dsh.example',
+  DSH_GITHUB_AUTH_ALLOWED_USERS: 'OctoCat, hubot',
+};
+
+test('disabled/inert when DSH_GITHUB_AUTH_CLIENT_ID is unset or blank', () => {
+  assert.equal(resolveConfig(undefined, {}).kind, 'disabled');
+  assert.equal(resolveConfig(undefined, { DSH_GITHUB_AUTH_CLIENT_ID: '  ' }).kind, 'disabled');
+});
+
+test('resolves from the environment with defaults', () => {
+  const result = resolveConfig(undefined, { ...base });
+  assert.equal(result.kind, 'enabled');
+  if (result.kind !== 'enabled') return;
+  assert.equal(result.config.clientId, 'Iv1.test');
+  assert.equal(result.config.clientSecret, 'file-secret');
+  assert.equal(result.config.publicUrl, 'https://dsh.example');
+  assert.deepEqual([...result.config.allowedUsers], ['octocat', 'hubot']);
+  assert.equal(result.config.sessionDays, 7);
+  assert.equal(result.config.webUrl, 'https://github.com');
+  assert.equal(result.config.apiUrl, 'https://api.github.com');
+});
+
+test('handles inline secret, deletes env secret always, and rejects missing or conflicting secrets', () => {
+  const env: Record<string, string | undefined> = {
+    ...base,
+    DSH_GITHUB_AUTH_CLIENT_SECRET_FILE: undefined,
+    DSH_GITHUB_AUTH_CLIENT_SECRET: 'inline-secret',
+  };
+  const ok = resolveConfig(undefined, env);
+  assert.equal(ok.kind, 'enabled');
+  assert.equal(ok.kind === 'enabled' && ok.config.clientSecret, 'inline-secret');
+  assert.equal('DSH_GITHUB_AUTH_CLIENT_SECRET' in env, false);
+
+  // Deleted even when disabled.
+  const disabledEnv: Record<string, string | undefined> = {
+    DSH_GITHUB_AUTH_CLIENT_SECRET: 'leftover',
+  };
+  assert.equal(resolveConfig(undefined, disabledEnv).kind, 'disabled');
+  assert.equal('DSH_GITHUB_AUTH_CLIENT_SECRET' in disabledEnv, false);
+
+  // Missing secret fails closed.
+  assert.equal(
+    resolveConfig(undefined, { ...base, DSH_GITHUB_AUTH_CLIENT_SECRET_FILE: undefined }).kind,
+    'invalid',
+  );
+
+  // Conflicting secrets (both file and inline non-empty) fail closed.
+  const conflictEnv: Record<string, string | undefined> = {
+    ...base,
+    DSH_GITHUB_AUTH_CLIENT_SECRET: 'also-set',
+  };
+  const conflict = resolveConfig(undefined, conflictEnv);
+  assert.equal(conflict.kind, 'invalid');
+  assert.equal('DSH_GITHUB_AUTH_CLIENT_SECRET' in conflictEnv, false);
+
+  // Empty inline secret alongside CLIENT_SECRET_FILE (e.g. Docker Compose default) is allowed.
+  const composeEnv: Record<string, string | undefined> = {
+    ...base,
+    DSH_GITHUB_AUTH_CLIENT_SECRET: '',
+  };
+  assert.equal(resolveConfig(undefined, composeEnv).kind, 'enabled');
+});
+
+test('CLIENT_SECRET_FILE rejects missing or empty files', () => {
+  assert.equal(
+    resolveConfig(undefined, {
+      ...base,
+      DSH_GITHUB_AUTH_CLIENT_SECRET_FILE: join(dir, 'does-not-exist'),
+    }).kind,
+    'invalid',
+  );
+  assert.equal(
+    resolveConfig(undefined, { ...base, DSH_GITHUB_AUTH_CLIENT_SECRET_FILE: emptySecretFile }).kind,
+    'invalid',
+  );
+});
+
+test('publicUrl must be an origin without path, query, fragment, credentials, or trailing slash', () => {
+  for (const bad of [
+    '',
+    'not-a-url',
+    'ftp://dsh.example',
+    'https://dsh.example/',
+    'https://dsh.example/sub',
+    'https://dsh.example?a=1',
+    'https://dsh.example#frag',
+    'https://user:pass@dsh.example',
+  ]) {
+    assert.equal(
+      resolveConfig(undefined, { ...base, DSH_GITHUB_AUTH_PUBLIC_URL: bad }).kind,
+      'invalid',
+      bad,
+    );
+  }
+  assert.equal(
+    resolveConfig(undefined, { ...base, DSH_GITHUB_AUTH_PUBLIC_URL: 'http://127.0.0.1:3080' }).kind,
+    'enabled',
+  );
+});
+
+test('webUrl and apiUrl require https except on loopback hosts', () => {
+  for (const field of ['DSH_GITHUB_AUTH_WEB_URL', 'DSH_GITHUB_AUTH_API_URL'] as const) {
+    assert.equal(
+      resolveConfig(undefined, { ...base, [field]: 'http://github.example' }).kind,
+      'invalid',
+    );
+    assert.equal(
+      resolveConfig(undefined, { ...base, [field]: 'http://localhost.evil.com' }).kind,
+      'invalid',
+    );
+    assert.equal(
+      resolveConfig(undefined, { ...base, [field]: 'https://github.example?x=1' }).kind,
+      'invalid',
+    );
+    assert.equal(
+      resolveConfig(undefined, { ...base, [field]: 'https://github.example#top' }).kind,
+      'invalid',
+    );
+    assert.equal(
+      resolveConfig(undefined, { ...base, [field]: 'http://127.0.0.1:8080' }).kind,
+      'enabled',
+    );
+    assert.equal(
+      resolveConfig(undefined, { ...base, [field]: 'http://localhost:8080' }).kind,
+      'enabled',
+    );
+    assert.equal(
+      resolveConfig(undefined, { ...base, [field]: 'http://[::1]:8080' }).kind,
+      'enabled',
+    );
+    assert.equal(
+      resolveConfig(undefined, { ...base, [field]: 'https://ghe.example.com/api/v3/' }).kind,
+      'enabled',
+    );
+  }
+});
+
+test('fails closed on an empty allowlist and supports comma/whitespace separators', () => {
+  assert.equal(
+    resolveConfig(undefined, { ...base, DSH_GITHUB_AUTH_ALLOWED_USERS: ' , \t\n ' }).kind,
+    'invalid',
+  );
+  const res = resolveConfig(undefined, {
+    ...base,
+    DSH_GITHUB_AUTH_ALLOWED_USERS: 'Alice,  Bob\nCHARLIE',
+  });
+  assert.equal(res.kind, 'enabled');
+  if (res.kind === 'enabled') {
+    assert.deepEqual([...res.config.allowedUsers], ['alice', 'bob', 'charlie']);
+  }
+});
+
+test('DSH_GITHUB_AUTH_SESSION_DAYS accepts whole days from 1 to 365', () => {
+  assert.equal(
+    resolveConfig(undefined, { ...base, DSH_GITHUB_AUTH_SESSION_DAYS: '1' }).kind,
+    'enabled',
+  );
+  assert.equal(
+    resolveConfig(undefined, { ...base, DSH_GITHUB_AUTH_SESSION_DAYS: '365' }).kind,
+    'enabled',
+  );
+  for (const bad of ['0', '366', '1.5', 'x', '-1']) {
+    assert.equal(
+      resolveConfig(undefined, { ...base, DSH_GITHUB_AUTH_SESSION_DAYS: bad }).kind,
+      'invalid',
+      bad,
+    );
+  }
+});
+
+function fakeCtx(credentials: CredentialStore = fakeCredentials()) {
+  const routes = new Map<string, { auth?: string; handler: RouteHandler }>();
+  const providers: AuthenticationProvider[] = [];
+  const hooks: WebRequestHook[] = [];
+  const peerOptions: unknown[] = [];
+  const logger = silentLogger();
+  const peer = { kind: 'owner-peer' };
+  const ctx: PluginContext = {
+    connection: {
+      createPeer(options: { principal: { kind: 'owner' } }) {
+        peerOptions.push(options);
+        return peer;
+      },
+      authentication: {
+        register(provider: AuthenticationProvider) {
+          providers.push(provider);
+          return async () => {};
+        },
+        authenticate(request): PeerAdmission {
+          for (const provider of providers) {
+            const admitted = provider.authenticate(request);
+            if (admitted !== undefined) return { peer: admitted };
+          }
+          return { rejection: 401 };
+        },
+      },
+    },
+    credentials,
+    logger,
+    webServer: {
+      register(route) {
+        routes.set(route.path, { auth: route.auth, handler: route.handler });
+        return () => {
+          routes.delete(route.path);
+        };
+      },
+    },
+    effect(callback) {
+      return callback();
+    },
+    on(_event, listener) {
+      hooks.push(listener);
+      return () => {};
+    },
+    bail(): WebAdmission | undefined {
+      return { kind: 'allow' };
+    },
+  };
+  return { ctx, routes, providers, hooks, peerOptions, peer, logger };
+}
+
+const configured = () => ({
+  clientId: 'Iv1.test',
+  clientSecretFile: secretFile,
+  publicUrl: 'https://dsh.example',
+  allowedUsers: ['octocat'],
+});
+
+test('apply registers only /auth/github/status (enabled: false) when not configured', async () => {
+  const { ctx, routes, providers, hooks, peerOptions, logger } = fakeCtx();
+  const saved = process.env.DSH_GITHUB_AUTH_CLIENT_ID;
+  delete process.env.DSH_GITHUB_AUTH_CLIENT_ID;
+  try {
+    await apply(ctx);
+  } finally {
+    if (saved !== undefined) process.env.DSH_GITHUB_AUTH_CLIENT_ID = saved;
+  }
+  assert.deepEqual([...routes.keys()], ['/auth/github/status']);
+  assert.equal(providers.length, 0);
+  assert.equal(hooks.length, 0);
+  assert.equal(peerOptions.length, 0);
+  assert.match(logger.lines.join('\n'), /github-login: not configured/u);
+  const statusHandler = routes.get('/auth/github/status')?.handler;
+  assert.ok(statusHandler);
+  const res = await call(statusHandler, { path: '/auth/github/status' });
+  assert.equal(res.status, 200);
+  assert.deepEqual(JSON.parse(res.body), { enabled: false });
+});
+
+test('apply fails closed and logs an error when the config is invalid', async () => {
+  const { ctx, routes, providers, hooks, logger } = fakeCtx();
+  await apply(ctx, { ...configured(), allowedUsers: [] });
+  assert.deepEqual([...routes.keys()], ['/auth/github/status']);
+  assert.equal(providers.length, 0);
+  assert.equal(hooks.length, 0);
+  assert.match(logger.lines.join('\n'), /disabled, configuration is invalid: .*ALLOWED_USERS/u);
+  const res = await call(routes.get('/auth/github/status')!.handler, {
+    path: '/auth/github/status',
+  });
+  assert.deepEqual(JSON.parse(res.body), { enabled: false });
+});
+
+test('apply registers anonymous /auth/github/* routes, one owner provider, and the / hook (never exact /)', async () => {
+  const credentials = fakeCredentials();
+  const { ctx, routes, providers, hooks, peer, peerOptions } = fakeCtx(credentials);
+  await apply(ctx, configured());
+  assert.deepEqual([...routes.keys()].sort(), [
+    '/auth/github/callback',
+    '/auth/github/login',
+    '/auth/github/logout',
+    '/auth/github/status',
+  ]);
+  for (const route of routes.values()) {
+    assert.equal(route.auth, 'anonymous');
+  }
+  assert.equal(providers.length, 1);
+  assert.equal(hooks.length, 1);
+  assert.deepEqual(peerOptions, [{ principal: { kind: 'owner' } }]);
+
+  const statusRes = await call(routes.get('/auth/github/status')!.handler, {
+    path: '/auth/github/status',
+  });
+  assert.deepEqual(JSON.parse(statusRes.body), { enabled: true });
+
+  const { BrowserSessions, loadSigningKey } = await import('../src/session.ts');
+  const sessions = new BrowserSessions(await loadSigningKey(credentials), {
+    publicUrl: 'https://dsh.example',
+    sessionDays: 7,
+    allowedUsers: new Set(['octocat']),
+  });
+  const cookie = sessions.issue('octocat').split(';')[0] ?? '';
+  assert.equal(providers[0]?.authenticate({ headers: { host: 'dsh.example', cookie } }), peer);
+  assert.equal(providers[0]?.authenticate({ headers: { host: 'dsh.example' } }), undefined);
+  assert.equal(
+    providers[0]?.authenticate({ headers: { host: 'other.example', cookie } }),
+    undefined,
+  );
+});
+
+test('apply fails closed when the signing key record is corrupt', async () => {
+  const { ctx, routes, providers, hooks, logger } = fakeCtx(
+    fakeCredentials({ kind: 'grant', payload: { version: 1, secret: 'short' } }),
+  );
+  await apply(ctx, configured());
+  assert.deepEqual([...routes.keys()], ['/auth/github/status']);
+  assert.equal(providers.length, 0);
+  assert.equal(hooks.length, 0);
+  assert.match(
+    logger.lines.join('\n'),
+    /cannot load the github-login\/browser-session signing key/u,
+  );
+  const res = await call(routes.get('/auth/github/status')!.handler, {
+    path: '/auth/github/status',
+  });
+  assert.deepEqual(JSON.parse(res.body), { enabled: false });
+});
