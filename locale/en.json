@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "GitHub Login",
+    "description": "Sign in to the Web UI with a GitHub App for an allowlisted set of GitHub users, alongside dsh's own token and remote login. Inert until DSH_GITHUB_AUTH_CLIENT_ID is set."
+  }
+}

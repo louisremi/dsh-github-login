@@ -1,0 +1,3 @@
+- insert:
+    - id: github-login
+      name: "@louisremi/dsh-github-login"
