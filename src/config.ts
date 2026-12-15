@@ -11,14 +11,49 @@ export interface RawConfig {
   apiUrl?: string | undefined;
 }
 
+/**
+ * Allowed GitHub logins (lower case), each optionally pinned to the account's
+ * numeric id. A login can be renamed and the freed name registered by someone
+ * else; a pinned entry only ever admits the account it was pinned to.
+ */
+export type AllowList = ReadonlyMap<string, number | undefined>;
+
+/** Whether a GitHub account (its current login and numeric id) is allowed. */
+export function isAllowed(allowed: AllowList, login: string, id: number): boolean {
+  const key = login.toLowerCase();
+  if (!allowed.has(key)) return false;
+  const pinned = allowed.get(key);
+  return pinned === undefined || pinned === id;
+}
+
+/** Parse `login` and `login:id` allowlist entries. */
+export function parseAllowList(entries: readonly string[]): Map<string, number | undefined> {
+  const allowed = new Map<string, number | undefined>();
+  for (const entry of entries) {
+    const match = /^([^:\s]+?)(?::(\d+))?$/u.exec(entry);
+    const login = match?.[1]?.toLowerCase();
+    const id = match?.[2] === undefined ? undefined : Number(match[2]);
+    if (login === undefined || (id !== undefined && !(Number.isSafeInteger(id) && id > 0))) {
+      throw new Error(
+        `DSH_GITHUB_AUTH_ALLOWED_USERS entry ${JSON.stringify(entry)} is not \`login\` or \`login:id\``,
+      );
+    }
+    if (allowed.has(login) && allowed.get(login) !== id) {
+      throw new Error(`DSH_GITHUB_AUTH_ALLOWED_USERS lists ${login} twice with different ids`);
+    }
+    allowed.set(login, id);
+  }
+  return allowed;
+}
+
 /** Fully resolved, validated configuration. */
 export interface ResolvedConfig {
   clientId: string;
   clientSecret: string;
   /** DSH's own external origin, without a trailing slash. */
   publicUrl: string;
-  /** Lower-cased GitHub logins allowed to sign in. */
-  allowedUsers: Set<string>;
+  /** GitHub logins allowed to sign in, optionally pinned to account ids. */
+  allowedUsers: AllowList;
   /** Absolute lifetime of this plugin's browser session, in whole days. */
   sessionDays: number;
   /** GitHub web base URL, without a trailing slash. */
@@ -117,8 +152,8 @@ export function resolveConfig(raw: RawConfig | undefined, env: Env = process.env
     }
     const publicUrl = parsedPublic.origin;
 
-    const allowedUsers = new Set(
-      list(raw?.allowedUsers ?? env.DSH_GITHUB_AUTH_ALLOWED_USERS).map((u) => u.toLowerCase()),
+    const allowedUsers = parseAllowList(
+      list(raw?.allowedUsers ?? env.DSH_GITHUB_AUTH_ALLOWED_USERS),
     );
     if (allowedUsers.size === 0) {
       throw new Error(

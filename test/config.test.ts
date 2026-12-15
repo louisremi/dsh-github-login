@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { resolveConfig } from '../src/config.ts';
+import { isAllowed, parseAllowList, resolveConfig } from '../src/config.ts';
 import type {
   AuthenticationProvider,
   CredentialStore,
@@ -41,7 +41,7 @@ test('resolves from the environment with defaults', () => {
   assert.equal(result.config.clientId, 'Iv1.test');
   assert.equal(result.config.clientSecret, 'file-secret');
   assert.equal(result.config.publicUrl, 'https://dsh.example');
-  assert.deepEqual([...result.config.allowedUsers], ['octocat', 'hubot']);
+  assert.deepEqual([...result.config.allowedUsers.keys()], ['octocat', 'hubot']);
   assert.equal(result.config.sessionDays, 7);
   assert.equal(result.config.webUrl, 'https://github.com');
   assert.equal(result.config.apiUrl, 'https://api.github.com');
@@ -173,7 +173,35 @@ test('fails closed on an empty allowlist and supports comma/whitespace separator
   });
   assert.equal(res.kind, 'enabled');
   if (res.kind === 'enabled') {
-    assert.deepEqual([...res.config.allowedUsers], ['alice', 'bob', 'charlie']);
+    assert.deepEqual([...res.config.allowedUsers.keys()], ['alice', 'bob', 'charlie']);
+  }
+});
+
+test('allowlist entries may pin a login to a GitHub account id', () => {
+  const res = resolveConfig(undefined, {
+    ...base,
+    DSH_GITHUB_AUTH_ALLOWED_USERS: 'Alice:42, bob',
+  });
+  assert.equal(res.kind, 'enabled');
+  if (res.kind === 'enabled') {
+    assert.deepEqual(
+      [...res.config.allowedUsers],
+      [
+        ['alice', 42],
+        ['bob', undefined],
+      ],
+    );
+    assert.equal(isAllowed(res.config.allowedUsers, 'ALICE', 42), true);
+    assert.equal(isAllowed(res.config.allowedUsers, 'alice', 7), false);
+    assert.equal(isAllowed(res.config.allowedUsers, 'bob', 7), true);
+    assert.equal(isAllowed(res.config.allowedUsers, 'carol', 42), false);
+  }
+  for (const bad of ['alice:', 'alice:x', 'alice:0', ':42', 'alice:1:2', 'alice:1,alice:2']) {
+    assert.equal(
+      resolveConfig(undefined, { ...base, DSH_GITHUB_AUTH_ALLOWED_USERS: bad }).kind,
+      'invalid',
+      bad,
+    );
   }
 });
 
@@ -313,15 +341,25 @@ test('apply registers anonymous /auth/github/* routes, one owner provider, and t
   const sessions = new BrowserSessions(await loadSigningKey(credentials), {
     publicUrl: 'https://dsh.example',
     sessionDays: 7,
-    allowedUsers: new Set(['octocat']),
+    allowedUsers: parseAllowList(['octocat']),
   });
-  const cookie = sessions.issue('octocat').split(';')[0] ?? '';
+  const cookie = sessions.issue('octocat', 1).split(';')[0] ?? '';
   assert.equal(providers[0]?.authenticate({ headers: { host: 'dsh.example', cookie } }), peer);
   assert.equal(providers[0]?.authenticate({ headers: { host: 'dsh.example' } }), undefined);
   assert.equal(
     providers[0]?.authenticate({ headers: { host: 'other.example', cookie } }),
     undefined,
   );
+});
+
+test('apply warns about allowlist entries not pinned to a GitHub account id', async () => {
+  const pinned = fakeCtx(fakeCredentials());
+  await apply(pinned.ctx, { ...configured(), allowedUsers: ['octocat:1'] });
+  assert.doesNotMatch(pinned.logger.lines.join('\n'), /not pinned/u);
+
+  const unpinned = fakeCtx(fakeCredentials());
+  await apply(unpinned.ctx, { ...configured(), allowedUsers: ['octocat:1', 'hubot'] });
+  assert.match(unpinned.logger.lines.join('\n'), /hubot not pinned to a GitHub account id/u);
 });
 
 test('apply fails closed when the signing key record is corrupt', async () => {

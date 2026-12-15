@@ -41,7 +41,7 @@ const child = spawn(
       DSH_GITHUB_AUTH_CLIENT_ID: github.clientId,
       DSH_GITHUB_AUTH_CLIENT_SECRET_FILE: join(work, 'secret'),
       DSH_GITHUB_AUTH_PUBLIC_URL: publicUrl,
-      DSH_GITHUB_AUTH_ALLOWED_USERS: 'OctoCat',
+      DSH_GITHUB_AUTH_ALLOWED_USERS: 'OctoCat:1',
       DSH_GITHUB_AUTH_WEB_URL: github.baseUrl,
       DSH_GITHUB_AUTH_API_URL: github.baseUrl,
     },
@@ -197,6 +197,20 @@ try {
   assert.equal(intruderRes.status, 403);
   assert.equal(pair(intruderRes, 'dsh-github-', 'dsh-github-state='), undefined);
   github.login = 'octocat';
+
+  // Someone who registered the pinned login under another account id gets 403 too.
+  github.id = 2;
+  const squatLogin = await send('/auth/github/login', nav);
+  const squatState = pair(squatLogin, 'dsh-github-state=');
+  assert.ok(squatState);
+  const squatCb = new URL(github.approve(location(squatLogin)));
+  const squatRes = await send(`${squatCb.pathname}${squatCb.search}`, {
+    ...crossSiteNav,
+    cookie: squatState,
+  });
+  assert.equal(squatRes.status, 403);
+  assert.equal(pair(squatRes, 'dsh-github-', 'dsh-github-state='), undefined);
+  github.id = 1;
 
   // Undeclared Host gets 403 everywhere.
   assert.equal((await send('/', { host: 'evil.test', accept: 'text/html' })).status, 403);

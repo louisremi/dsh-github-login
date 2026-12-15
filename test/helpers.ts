@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createServer, type IncomingMessage, request, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { ResolvedConfig } from '../src/config.ts';
+import { parseAllowList, type ResolvedConfig } from '../src/config.ts';
 import type { CredentialRecord, CredentialStore, Logger, WebRequestHook } from '../src/context.ts';
 import { CREDENTIAL_KEY } from '../src/session.ts';
 
@@ -34,7 +34,7 @@ export function config(overrides: Partial<ResolvedConfig> = {}): ResolvedConfig 
     clientId: 'Iv1.test',
     clientSecret: 'client-secret',
     publicUrl: 'https://dsh.example',
-    allowedUsers: new Set(['octocat']),
+    allowedUsers: parseAllowList(['octocat']),
     sessionDays: 7,
     webUrl: 'https://github.com',
     apiUrl: 'https://api.github.com',
@@ -48,11 +48,13 @@ export class MockGitHub {
   clientId = 'Iv1.test';
   clientSecret = 'client-secret';
   login = 'octocat';
+  /** Numeric account id `GET /user` reports alongside `login`. */
+  id = 1;
   tokenError: { status?: number; body: Record<string, unknown> } | undefined;
   userError: { status: number; body: Record<string, unknown> } | undefined;
   userPayloadOverride: Record<string, unknown> | undefined;
   readonly codes = new Map<string, { challenge: string; redirectUri: string }>();
-  readonly tokens = new Map<string, string>();
+  readonly tokens = new Map<string, { login: string; id: number }>();
   tokenRequests: Array<{ form: URLSearchParams; headers: IncomingMessage['headers'] }> = [];
   userRequests: Array<{ headers: IncomingMessage['headers'] }> = [];
 
@@ -114,7 +116,7 @@ export class MockGitHub {
         });
       }
       const accessToken = `ghu_${this.tokens.size}_${Math.random().toString(36).slice(2)}`;
-      this.tokens.set(accessToken, this.login);
+      this.tokens.set(accessToken, { login: this.login, id: this.id });
       return json(200, {
         access_token: accessToken,
         token_type: 'bearer',
@@ -129,14 +131,14 @@ export class MockGitHub {
       }
       const auth = req.headers.authorization ?? '';
       const token = auth.startsWith('Bearer ') ? auth.slice('Bearer '.length) : '';
-      const login = this.tokens.get(token);
-      if (login === undefined) {
+      const account = this.tokens.get(token);
+      if (account === undefined) {
         return json(401, { message: 'Bad credentials' });
       }
       if (this.userPayloadOverride !== undefined) {
         return json(200, this.userPayloadOverride);
       }
-      return json(200, { id: 1, login, name: 'Test User' });
+      return json(200, { id: account.id, login: account.login, name: 'Test User' });
     }
 
     res.writeHead(404).end();

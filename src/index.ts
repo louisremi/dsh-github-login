@@ -52,6 +52,14 @@ export async function apply(ctx: PluginContext, raw?: RawConfig): Promise<void> 
   }
 
   const { config } = result;
+  const unpinned = [...config.allowedUsers].filter(([, id]) => id === undefined);
+  if (unpinned.length > 0) {
+    // A GitHub login can be renamed and the freed name registered by someone else.
+    logger.warn(
+      `github-login: ${unpinned.map(([login]) => login).join(', ')} not pinned to a GitHub account id; ` +
+        'write login:id in DSH_GITHUB_AUTH_ALLOWED_USERS (each sign-in logs the id) so a renamed login cannot be claimed',
+    );
+  }
 
   let key: Buffer;
   try {

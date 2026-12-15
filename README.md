@@ -9,8 +9,8 @@ dsh's native launch-token / QR / device-pairing login and
   App only needs its `Client ID` and a `Client Secret`. The user OAuth access
   token is used once to call `GET /user` and immediately discarded.
 - **Static, immutable allowlist.** Allowed GitHub logins come from
-  `DSH_GITHUB_AUTH_ALLOWED_USERS` (case-insensitive) and are re-checked on
-  every request.
+  `DSH_GITHUB_AUTH_ALLOWED_USERS` (case-insensitive), can be pinned to the
+  account's numeric id, and are re-checked on every request.
 - **Native sign-in stays intact.** Unauthenticated requests to `/` on
   `DSH_GITHUB_AUTH_PUBLIC_URL` receive a clean `401` sign-in page with a
   **"Login with GitHub"** button and a fallback link to `/?login=native`.
@@ -53,10 +53,20 @@ config: `clientId`, `clientSecretFile`, `publicUrl`, `allowedUsers`,
 | `DSH_GITHUB_AUTH_CLIENT_SECRET_FILE` | yes¹     | Path to a file holding the GitHub App Client Secret (recommended, e.g. a Docker secret).                                                                          |
 | `DSH_GITHUB_AUTH_CLIENT_SECRET`      | yes¹     | Inline fallback for the Client Secret. Always deleted from `process.env` at startup so agent subprocesses never inherit it.                                       |
 | `DSH_GITHUB_AUTH_PUBLIC_URL`         | yes      | External origin as browsers see dsh, e.g. `https://dsh.example.com` (no path, query, fragment, or trailing slash). Callback URL is `<this>/auth/github/callback`. |
-| `DSH_GITHUB_AUTH_ALLOWED_USERS`      | yes      | Comma- or whitespace-separated GitHub usernames allowed to sign in (case-insensitive). Empty fails closed.                                                        |
+| `DSH_GITHUB_AUTH_ALLOWED_USERS`      | yes      | Comma- or whitespace-separated GitHub usernames allowed to sign in (case-insensitive), each best written `login:id` (see below). Empty fails closed.              |
 | `DSH_GITHUB_AUTH_SESSION_DAYS`       | no       | Session lifetime in whole days (`1`–`365`, default `7`).                                                                                                          |
 | `DSH_GITHUB_AUTH_WEB_URL`            | no       | GitHub web base URL (default `https://github.com`). Must use `https:` except on loopback (`127.0.0.1`, `localhost`, `[::1]`) for offline tests.                   |
 | `DSH_GITHUB_AUTH_API_URL`            | no       | GitHub REST API base URL (default `https://api.github.com`). Must use `https:` except on loopback for offline tests.                                              |
+
+### Pin each login to its GitHub account id
+
+A GitHub username can be renamed, and someone else can then register the freed
+name. Write each allowlist entry as `login:id`, where `id` is the account's
+numeric GitHub id: a pinned entry only admits that account, at sign-in and on
+every later request. Unpinned entries still work, but the plugin warns about
+them at startup. To find an id, sign in once (the log line reads
+`octocat (id 583231) signed in; pin this account with octocat:583231`) or open
+`https://api.github.com/users/<login>`.
 
 ¹ Configure **either** `DSH_GITHUB_AUTH_CLIENT_SECRET_FILE` **or**
 `DSH_GITHUB_AUTH_CLIENT_SECRET`, not both. Setting both non-empty values fails
@@ -71,7 +81,7 @@ services:
       DSH_GITHUB_AUTH_CLIENT_ID: Iv23li...
       DSH_GITHUB_AUTH_CLIENT_SECRET_FILE: /run/secrets/dsh_github_client_secret
       DSH_GITHUB_AUTH_PUBLIC_URL: https://dsh.example.com
-      DSH_GITHUB_AUTH_ALLOWED_USERS: alice,bob
+      DSH_GITHUB_AUTH_ALLOWED_USERS: alice:1001,bob:1002
     secrets:
       - dsh_github_client_secret
 ```
@@ -95,19 +105,19 @@ Cloudflare Tunnel, etc.):
 
 ## Routes
 
-| Route                       | Behaviour                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /` (hook)              | On `DSH_GITHUB_AUTH_PUBLIC_URL`, when unauthenticated and without `?token=`, `?login=qr`, or `?login=native`, enforces `webserver/authorize` and renders a `401` sign-in page with **"Login with GitHub"** and a fallback link to `/?login=native`. Authenticated requests pass through to dsh's `index.html`.                                                                                                                                                                                                                                 |
-| `GET /auth/github/login`    | Verifies `Host` matches `DSH_GITHUB_AUTH_PUBLIC_URL`, creates a PKCE verifier + `state` and keeps them in an HMAC-signed `HttpOnly; SameSite=Lax` `dsh-github-state` cookie (`Path=/auth/github`, 10-minute TTL; no server-side table, so nobody can evict another browser's login), and `302`s to GitHub's authorize endpoint.                                                                                                                                                                                                                |
-| `GET /auth/github/callback` | Verifies `Host`, the state cookie's signature and age, and a constant-time `state` match against it; exchanges the code with PKCE `code_verifier`, fetches `GET /user`, discards the GitHub access token, checks `DSH_GITHUB_AUTH_ALLOWED_USERS`, and on success sets the session cookie and answers a small same-origin page that refreshes to `/` (a `303` would carry GitHub's cross-site navigation on to `/`, which dsh's request fence refuses). Refusals clear the state cookie and return `403` with retry and `/?login=native` links. |
-| `GET /auth/github/logout`   | Clears `dsh-github-*` plus dsh's `dsh-auth-*` and `dsh-remote-*` cookies in this browser and `303`s to `/`.                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `GET /auth/github/status`   | Always registered; returns `{ "enabled": true \| false }` for the Settings UI client half.                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Route                       | Behaviour                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `GET /` (hook)              | On `DSH_GITHUB_AUTH_PUBLIC_URL`, when unauthenticated and without `?token=`, `?login=qr`, or `?login=native`, enforces `webserver/authorize` and renders a `401` sign-in page with **"Login with GitHub"** and a fallback link to `/?login=native`. Authenticated requests pass through to dsh's `index.html`.                                                                                                                                                                                                                                                                       |
+| `GET /auth/github/login`    | Verifies `Host` matches `DSH_GITHUB_AUTH_PUBLIC_URL`, creates a PKCE verifier + `state` and keeps them in an HMAC-signed `HttpOnly; SameSite=Lax` `dsh-github-state` cookie (`Path=/auth/github`, 10-minute TTL; no server-side table, so nobody can evict another browser's login), and `302`s to GitHub's authorize endpoint.                                                                                                                                                                                                                                                      |
+| `GET /auth/github/callback` | Verifies `Host`, the state cookie's signature and age, and a constant-time `state` match against it; exchanges the code with PKCE `code_verifier`, fetches `GET /user`, discards the GitHub access token, checks the login (and its pinned id) against `DSH_GITHUB_AUTH_ALLOWED_USERS`, and on success sets the session cookie and answers a small same-origin page that refreshes to `/` (a `303` would carry GitHub's cross-site navigation on to `/`, which dsh's request fence refuses). Refusals clear the state cookie and return `403` with retry and `/?login=native` links. |
+| `GET /auth/github/logout`   | Clears `dsh-github-*` plus dsh's `dsh-auth-*` and `dsh-remote-*` cookies in this browser and `303`s to `/`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `GET /auth/github/status`   | Always registered; returns `{ "enabled": true \| false }` for the Settings UI client half.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 ## Sessions & revocation
 
 - Cookie `dsh-github-<base64url(sha256(authority))>`, `HttpOnly; SameSite=Lax;
   Path=/`, plus `Secure` when `DSH_GITHUB_AUTH_PUBLIC_URL` uses `https:`.
-- Value format: `v1.<base64url JSON { authority, login, iat, exp }>.<base64url
+- Value format: `v1.<base64url JSON { authority, login, id, iat, exp }>.<base64url
   HMAC-SHA256>`.
 - The 32-byte signing key is stored in dsh's credential store under
   `github-login/browser-session`. If an existing record is corrupt, the plugin

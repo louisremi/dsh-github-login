@@ -30,6 +30,8 @@ export interface CompleteLoginParams {
 
 export interface GitHubIdentity {
   login: string;
+  /** The account's numeric id: unlike the login, it never changes or passes to someone else. */
+  id: number;
 }
 
 export class GitHubOAuthClient {
@@ -105,10 +107,17 @@ export class GitHubOAuthClient {
     if (!userRes.ok) {
       throw new Error(`GitHub GET /user failed with HTTP ${userRes.status}`);
     }
-    const userPayload = (await userRes.json()) as { login?: unknown };
+    const userPayload = (await userRes.json()) as { login?: unknown; id?: unknown };
     if (typeof userPayload.login !== 'string' || userPayload.login.trim() === '') {
       throw new Error('GitHub GET /user response did not contain a valid login');
     }
-    return { login: userPayload.login.trim() };
+    if (
+      typeof userPayload.id !== 'number' ||
+      !Number.isSafeInteger(userPayload.id) ||
+      userPayload.id <= 0
+    ) {
+      throw new Error('GitHub GET /user response did not contain a valid id');
+    }
+    return { login: userPayload.login.trim(), id: userPayload.id };
   }
 }

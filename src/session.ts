@@ -3,11 +3,12 @@
  * dsh accepts through a registered `AuthenticationProvider` (`connection.authentication`).
  *
  * Cookie: `dsh-github-<b64url sha256(authority)>=v1.<b64url payload>.<b64url HMAC-SHA256>`,
- * where the payload is `{ authority, login, iat, exp }` (milliseconds). The signing
+ * where the payload is `{ authority, login, id, iat, exp }` (times in milliseconds). The signing
  * key lives in dsh's credential store (`github-login/browser-session`): deleting
  * that record and restarting dsh revokes every session.
  */
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { type AllowList, isAllowed } from './config.ts';
 import type { CredentialRecord, CredentialStore, HeadersLike } from './context.ts';
 
 export const CREDENTIAL_KEY = 'github-login/browser-session';
@@ -18,6 +19,8 @@ const DAY_MS = 86_400_000;
 interface Payload {
   authority: string;
   login: string;
+  /** GitHub account id, so a session never outlives a pin added for another account. */
+  id: number;
   iat: number;
   exp: number;
 }
@@ -75,8 +78,8 @@ export interface SessionOptions {
   publicUrl: string;
   /** Absolute session lifetime in whole days. */
   sessionDays: number;
-  /** Checked on every request, so removing a login revokes its sessions at once. */
-  allowedUsers: ReadonlySet<string>;
+  /** Checked on every request, so removing or re-pinning a login revokes its sessions at once. */
+  allowedUsers: AllowList;
   now?: () => number;
 }
 
@@ -108,11 +111,17 @@ export class BrowserSessions {
     return `Max-Age=${maxAgeSeconds}; Path=/; HttpOnly; SameSite=Lax${this.secure ? '; Secure' : ''}`;
   }
 
-  /** Set-Cookie for a verified, allowed GitHub login. */
-  issue(login: string): string {
+  /** Set-Cookie for a verified, allowed GitHub account. */
+  issue(login: string, id: number): string {
     const iat = this.now();
     const exp = iat + this.lifetimeMs;
-    const payload: Payload = { authority: this.authority, login: login.toLowerCase(), iat, exp };
+    const payload: Payload = {
+      authority: this.authority,
+      login: login.toLowerCase(),
+      id,
+      iat,
+      exp,
+    };
     const body = `v${VERSION}.${Buffer.from(JSON.stringify(payload)).toString('base64url')}`;
     const value = `${body}.${this.sign(body).toString('base64url')}`;
     return `${this.cookieName}=${value}; ${this.attributes(this.lifetimeMs / 1000)}; Expires=${new Date(exp).toUTCString()}`;
@@ -149,12 +158,13 @@ export class BrowserSessions {
       if (
         payload.authority !== this.authority ||
         typeof payload.login !== 'string' ||
+        !Number.isSafeInteger(payload.id) ||
         !Number.isSafeInteger(payload.iat) ||
         !Number.isSafeInteger(payload.exp) ||
         payload.iat > now ||
         payload.exp <= now ||
         payload.exp - payload.iat > this.lifetimeMs ||
-        !this.options.allowedUsers.has(payload.login)
+        !isAllowed(this.options.allowedUsers, payload.login, payload.id)
       ) {
         return undefined;
       }

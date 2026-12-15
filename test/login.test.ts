@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
+import { parseAllowList } from '../src/config.ts';
 import type { PeerAdmission, WebAdmission, WebAuthRequest } from '../src/context.ts';
 import { GitHubOAuthClient, pkceChallenge } from '../src/github.ts';
 import { LoginRoutes } from '../src/routes.ts';
@@ -42,9 +43,9 @@ async function setup(
     config: cfg,
     github: new GitHubOAuthClient(cfg.webUrl, cfg.apiUrl, cfg.clientId, cfg.clientSecret),
     sessions: {
-      issue(login) {
+      issue(login, id) {
         issued.push(login);
-        return sessions.issue(login);
+        return sessions.issue(login, id);
       },
       clear: () => sessions.clear(),
     },
@@ -126,7 +127,7 @@ test('full OAuth + PKCE login for allowed user sets signed session cookie and di
 });
 
 test('allowlist is enforced case-insensitively and refused users get 403 with retry and native links', async () => {
-  const { routes, issued } = await setup({ allowedUsers: new Set(['octocat']) });
+  const { routes, issued } = await setup({ allowedUsers: parseAllowList(['octocat']) });
   github.login = 'OctoCat';
   try {
     const ok = await startLogin(routes);
@@ -151,6 +152,45 @@ test('allowlist is enforced case-insensitively and refused users get 403 with re
   } finally {
     github.login = 'octocat';
   }
+});
+
+test('a pinned login only admits its GitHub account, so a renamed login cannot be claimed', async () => {
+  const { routes, issued, logger } = await setup({ allowedUsers: parseAllowList(['octocat:1']) });
+  github.id = 2; // someone else registered "octocat" after the owner renamed
+  try {
+    const squat = await startLogin(routes);
+    const res = await call(routes.callback, {
+      path: squat.path,
+      headers: { ...HOST, cookie: squat.stateCookie },
+    });
+    assert.equal(res.status, 403);
+    assert.equal(issued.length, 0);
+    assert.match(logger.lines.join('\n'), /octocat \(id 2\) is not the account .* pins/u);
+  } finally {
+    github.id = 1;
+  }
+  const owner = await startLogin(routes);
+  assert.equal(
+    (
+      await call(routes.callback, {
+        path: owner.path,
+        headers: { ...HOST, cookie: owner.stateCookie },
+      })
+    ).status,
+    200,
+  );
+  assert.deepEqual(issued, ['octocat']);
+  assert.doesNotMatch(logger.lines.join('\n'), /pin this account/u);
+});
+
+test('an unpinned sign-in logs the id to pin', async () => {
+  const { routes, logger } = await setup();
+  const flow = await startLogin(routes);
+  await call(routes.callback, { path: flow.path, headers: { ...HOST, cookie: flow.stateCookie } });
+  assert.match(
+    logger.lines.join('\n'),
+    /octocat \(id 1\) signed in; pin this account with octocat:1/u,
+  );
 });
 
 test('state enforces CSRF cookie binding, replay protection, integrity, and 10-minute TTL', async () => {
@@ -337,6 +377,30 @@ test('GitHub OAuth errors, HTTP errors, invalid /user payload, and network failu
     github.userPayloadOverride = undefined;
   }
 
+  // GET /user missing or invalid id
+  for (const payload of [
+    { login: 'octocat' },
+    { login: 'octocat', id: '1' },
+    { login: 'octocat', id: 0 },
+  ]) {
+    github.userPayloadOverride = payload;
+    try {
+      const flow = await startLogin(routes);
+      assert.equal(
+        (
+          await call(routes.callback, {
+            path: flow.path,
+            headers: { ...HOST, cookie: flow.stateCookie },
+          })
+        ).status,
+        403,
+        JSON.stringify(payload),
+      );
+    } finally {
+      github.userPayloadOverride = undefined;
+    }
+  }
+
   // Network failure (unreachable port)
   const unreachable = await setup({ webUrl: 'http://127.0.0.1:9', apiUrl: 'http://127.0.0.1:9' });
   const downFlow = await startLogin(unreachable.routes);
@@ -478,7 +542,7 @@ test('/ hook renders 401 Login with GitHub page on publicHost and passes through
   }
 
   // Authenticated request passes through so dsh serves index.html.
-  const cookie = cookiePair(sessions.issue('octocat'));
+  const cookie = cookiePair(sessions.issue('octocat', 1));
   const authed = await callHook(routes.requestHook, {
     path: '/',
     headers: { ...HOST, cookie },

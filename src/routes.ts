@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { ResolvedConfig } from './config.ts';
+import { isAllowed, type ResolvedConfig } from './config.ts';
 import type {
   AuthenticationRequest,
   Logger,
@@ -292,12 +292,23 @@ export class LoginRoutes {
     }
 
     const login = identity.login.toLowerCase();
-    if (!this.deps.config.allowedUsers.has(login)) {
-      this.denied(res, `${identity.login} is not in DSH_GITHUB_AUTH_ALLOWED_USERS`);
+    const allowed = this.deps.config.allowedUsers;
+    if (!isAllowed(allowed, login, identity.id)) {
+      this.denied(
+        res,
+        allowed.has(login)
+          ? `${identity.login} (id ${identity.id}) is not the account DSH_GITHUB_AUTH_ALLOWED_USERS pins that login to`
+          : `${identity.login} (id ${identity.id}) is not in DSH_GITHUB_AUTH_ALLOWED_USERS`,
+      );
       return;
     }
 
-    this.deps.logger.info(`github-login: ${identity.login} signed in`);
+    this.deps.logger.info(
+      `github-login: ${identity.login} (id ${identity.id}) signed in` +
+        (allowed.get(login) === undefined
+          ? `; pin this account with ${login}:${identity.id} in DSH_GITHUB_AUTH_ALLOWED_USERS`
+          : ''),
+    );
     // Not a 303 to `/`: a redirect would continue the navigation that started on
     // github.com, so the browser would send `/` with `Sec-Fetch-Site: cross-site`
     // and dsh's `webserver/authorize` fence would answer 403. A refresh issued by
@@ -307,7 +318,7 @@ export class LoginRoutes {
       200,
       'Signed in',
       `<p>Signed in as ${escapeHtml(identity.login)}.</p><a class="btn" href="/">Continue to DeepSeek Harness</a>`,
-      { 'set-cookie': [this.stateCookie('', 0), this.deps.sessions.issue(login)] },
+      { 'set-cookie': [this.stateCookie('', 0), this.deps.sessions.issue(login, identity.id)] },
       false,
       '<meta http-equiv="refresh" content="0;url=/">',
     );

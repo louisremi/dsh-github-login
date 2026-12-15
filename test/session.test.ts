@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { test } from 'node:test';
+import { parseAllowList } from '../src/config.ts';
 import {
   BrowserSessions,
   CREDENTIAL_KEY,
@@ -20,7 +21,7 @@ async function make(
   const sessions = new BrowserSessions(key, {
     publicUrl: options.publicUrl ?? `https://${HOST}`,
     sessionDays: options.days ?? 7,
-    allowedUsers: new Set(options.allowed ?? ['octocat']),
+    allowedUsers: parseAllowList(options.allowed ?? ['octocat']),
     now: options.now,
   });
   return { sessions, key, credentials };
@@ -31,7 +32,7 @@ const req = (cookie: string, host = HOST) => ({ headers: { host, cookie } });
 
 test('issue and verify round-trip, with Lax/HttpOnly/Secure attributes', async () => {
   const { sessions } = await make();
-  const setCookie = sessions.issue('OctoCat');
+  const setCookie = sessions.issue('OctoCat', 1);
   assert.match(setCookie, /^dsh-github-[A-Za-z0-9_-]+=v1\./u);
   assert.match(setCookie, /; Path=\/; HttpOnly; SameSite=Lax; Secure; Expires=/u);
   assert.match(setCookie, new RegExp(`Max-Age=${7 * 86_400};`, 'u'));
@@ -41,20 +42,23 @@ test('issue and verify round-trip, with Lax/HttpOnly/Secure attributes', async (
 
 test('verify accepts Fetch Headers and other cookies around ours', async () => {
   const { sessions } = await make();
-  const pair = pairOf(sessions.issue('octocat'));
+  const pair = pairOf(sessions.issue('octocat', 1));
   const headers = new Headers({ host: HOST, cookie: `a=1; ${pair}; b=2` });
   assert.equal(sessions.verify({ headers }), 'octocat');
 });
 
 test('no Secure attribute on an http public URL', async () => {
   const { sessions } = await make({ publicUrl: 'http://dsh.lan:3080' });
-  assert.doesNotMatch(sessions.issue('octocat'), /Secure/u);
-  assert.equal(sessions.verify(req(pairOf(sessions.issue('octocat')), 'dsh.lan:3080')), 'octocat');
+  assert.doesNotMatch(sessions.issue('octocat', 1), /Secure/u);
+  assert.equal(
+    sessions.verify(req(pairOf(sessions.issue('octocat', 1)), 'dsh.lan:3080')),
+    'octocat',
+  );
 });
 
 test('tampered payload or signature, malformed values, and duplicates are refused', async () => {
   const { sessions } = await make();
-  const pair = pairOf(sessions.issue('octocat'));
+  const pair = pairOf(sessions.issue('octocat', 1));
   const [name, value] = pair.split('=') as [string, string];
   const [v, body, sig] = value.split('.') as [string, string, string];
   const forgedBody = Buffer.from(
@@ -71,12 +75,12 @@ test('tampered payload or signature, malformed values, and duplicates are refuse
 test('a cookie signed by another key is refused', async () => {
   const a = await make();
   const b = await make();
-  assert.equal(b.sessions.verify(req(pairOf(a.sessions.issue('octocat')))), undefined);
+  assert.equal(b.sessions.verify(req(pairOf(a.sessions.issue('octocat', 1)))), undefined);
 });
 
 test('wrong Host is refused (sessions are bound to the public authority)', async () => {
   const { sessions } = await make();
-  const pair = pairOf(sessions.issue('octocat'));
+  const pair = pairOf(sessions.issue('octocat', 1));
   assert.equal(sessions.verify(req(pair, 'DSH.example')), 'octocat');
   assert.equal(sessions.verify(req(pair, '10.0.0.5:3080')), undefined);
 });
@@ -84,7 +88,7 @@ test('wrong Host is refused (sessions are bound to the public authority)', async
 test('expiry, future issue time, and over-long lifetimes are refused', async () => {
   let now = 1_000_000_000_000;
   const { sessions, key } = await make({ now: () => now, days: 1 });
-  const pair = pairOf(sessions.issue('octocat'));
+  const pair = pairOf(sessions.issue('octocat', 1));
   now += DAY - 1;
   assert.equal(sessions.verify(req(pair)), 'octocat');
   now += 1;
@@ -94,24 +98,36 @@ test('expiry, future issue time, and over-long lifetimes are refused', async () 
     const body = `v1.${Buffer.from(JSON.stringify(payload)).toString('base64url')}`;
     return `${sessions.cookieName}=${body}.${createHmac('sha256', key).update(body).digest('base64url')}`;
   };
-  const base = { authority: HOST, login: 'octocat' };
+  const base = { authority: HOST, login: 'octocat', id: 1 };
   assert.equal(sessions.verify(req(forge({ ...base, iat: now, exp: now + 2 * DAY }))), undefined);
   assert.equal(sessions.verify(req(forge({ ...base, iat: now + 10, exp: now + 100 }))), undefined);
   assert.equal(sessions.verify(req(forge({ ...base, iat: now, exp: now + 100 }))), base.login);
 });
 
 test('removing a user from the allowlist immediately revokes their sessions', async () => {
-  const allowed = new Set(['octocat']);
+  const allowed = parseAllowList(['octocat']);
   const credentials = fakeCredentials();
   const sessions = new BrowserSessions(await loadSigningKey(credentials), {
     publicUrl: `https://${HOST}`,
     sessionDays: 7,
     allowedUsers: allowed,
   });
-  const pair = pairOf(sessions.issue('octocat'));
+  const pair = pairOf(sessions.issue('octocat', 1));
+  assert.equal(sessions.verify(req(pair)), 'octocat');
+  // Pinning the login to another account revokes this account's session at once.
+  allowed.set('octocat', 2);
+  assert.equal(sessions.verify(req(pair)), undefined);
+  allowed.set('octocat', 1);
   assert.equal(sessions.verify(req(pair)), 'octocat');
   allowed.delete('octocat');
   assert.equal(sessions.verify(req(pair)), undefined);
+});
+
+test('a login pinned to an account id only admits that account, even after a rename', async () => {
+  const { sessions } = await make({ allowed: ['alice:42'] });
+  assert.equal(sessions.verify(req(pairOf(sessions.issue('alice', 42)))), 'alice');
+  // Someone who registered the freed name "alice" has another id.
+  assert.equal(sessions.verify(req(pairOf(sessions.issue('alice', 99)))), undefined);
 });
 
 test('signing key is created once, reused after restart, and corrupt record fails without overwrite', async () => {
