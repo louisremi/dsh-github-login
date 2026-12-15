@@ -8,6 +8,7 @@ import type {
   AuthenticationProvider,
   CredentialStore,
   PeerAdmission,
+  PeerScope,
   PluginContext,
   RouteHandler,
   WebAdmission,
@@ -250,12 +251,19 @@ function fakeCtx(credentials: CredentialStore = fakeCredentials()) {
   const providers: AuthenticationProvider[] = [];
   const hooks: WebRequestHook[] = [];
   const peerOptions: unknown[] = [];
+  const peers: Array<PeerScope & { abort: () => void }> = [];
   const logger = silentLogger();
-  const peer = { kind: 'owner-peer' };
   const ctx: PluginContext = {
     connection: {
       createPeer(options: { principal: { kind: 'owner' } }) {
         peerOptions.push(options);
+        const controller = new AbortController();
+        const peer = {
+          signal: controller.signal,
+          abort: () => controller.abort(),
+          dispose: async () => controller.abort(),
+        };
+        peers.push(peer);
         return peer;
       },
       authentication: {
@@ -293,7 +301,7 @@ function fakeCtx(credentials: CredentialStore = fakeCredentials()) {
       return { kind: 'allow' };
     },
   };
-  return { ctx, routes, providers, hooks, peerOptions, peer, logger };
+  return { ctx, routes, providers, hooks, peerOptions, peers, logger };
 }
 
 const configured = () => ({
@@ -339,7 +347,7 @@ test('apply fails closed and logs an error when the config is invalid', async ()
 
 test('apply registers anonymous /auth/github/* routes, one owner provider, and the / hook (never exact /)', async () => {
   const credentials = fakeCredentials();
-  const { ctx, routes, providers, hooks, peer, peerOptions } = fakeCtx(credentials);
+  const { ctx, routes, providers, hooks, peers, peerOptions } = fakeCtx(credentials);
   await apply(ctx, configured());
   assert.deepEqual([...routes.keys()].sort(), [
     '/auth/github/callback',
@@ -352,7 +360,7 @@ test('apply registers anonymous /auth/github/* routes, one owner provider, and t
   }
   assert.equal(providers.length, 1);
   assert.equal(hooks.length, 1);
-  assert.deepEqual(peerOptions, [{ principal: { kind: 'owner' } }]);
+  assert.equal(peerOptions.length, 0, 'Peers are created per session, on first use');
 
   const statusRes = await call(routes.get('/auth/github/status')!.handler, {
     path: '/auth/github/status',
@@ -364,14 +372,40 @@ test('apply registers anonymous /auth/github/* routes, one owner provider, and t
     publicUrl: 'https://dsh.example',
     sessionDays: 7,
     allowedUsers: parseAllowList(['octocat']),
+    now: (() => {
+      let t = Date.now() - 60_000; // behind the plugin's clock: no issue time in its future
+      return () => t++; // two sessions issued back to back still differ
+    })(),
   });
   const cookie = sessions.issue('octocat', 1).split(';')[0] ?? '';
-  assert.equal(providers[0]?.authenticate({ headers: { host: 'dsh.example', cookie } }), peer);
-  assert.equal(providers[0]?.authenticate({ headers: { host: 'dsh.example' } }), undefined);
-  assert.equal(
-    providers[0]?.authenticate({ headers: { host: 'other.example', cookie } }),
-    undefined,
-  );
+  const authenticate = (headers: Record<string, string>) => providers[0]?.authenticate({ headers });
+  const peer = authenticate({ host: 'dsh.example', cookie });
+  assert.equal(peer, peers[0]);
+  assert.deepEqual(peerOptions, [{ principal: { kind: 'owner' } }]);
+  assert.equal(authenticate({ host: 'dsh.example', cookie }), peer, 'one Peer per session');
+  assert.equal(authenticate({ host: 'dsh.example' }), undefined);
+  assert.equal(authenticate({ host: 'other.example', cookie }), undefined);
+
+  // Another session (another browser) gets its own Peer.
+  const other = sessions.issue('octocat', 1).split(';')[0] ?? '';
+  assert.notEqual(other, cookie);
+  const otherPeer = authenticate({ host: 'dsh.example', cookie: other });
+  assert.ok(otherPeer !== undefined && otherPeer !== peer);
+
+  // A Peer dsh disposed is replaced instead of locking the session out.
+  peers[0]?.abort();
+  const fresh = authenticate({ host: 'dsh.example', cookie });
+  assert.ok(fresh !== undefined && fresh !== peer);
+  assert.equal(fresh, peers.at(-1));
+
+  // Sign-out disposes that session's Peer only.
+  const logout = await call(routes.get('/auth/github/logout')!.handler, {
+    path: '/auth/github/logout',
+    headers: { host: 'dsh.example', cookie },
+  });
+  assert.equal(logout.status, 303);
+  assert.equal((fresh as PeerScope).signal.aborted, true);
+  assert.equal((otherPeer as PeerScope).signal.aborted, false);
 });
 
 test('apply warns about allowlist entries not pinned to a GitHub account id', async () => {

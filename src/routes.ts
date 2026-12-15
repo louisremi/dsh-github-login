@@ -33,6 +33,8 @@ export interface RouteDeps {
   config: ResolvedConfig;
   github: Pick<GitHubOAuthClient, 'authorizationUrl' | 'completeLogin'>;
   sessions: Pick<BrowserSessions, 'issue' | 'clear'>;
+  /** Ends this request's session server-side (its Peer and live connections), if any. */
+  signOut?: (req: IncomingMessage) => void;
   authorize: (request: WebAuthRequest, policy: WebAuthPolicy) => WebAdmission | undefined;
   authenticate: (request: AuthenticationRequest) => PeerAdmission;
   logger: Logger;
@@ -331,6 +333,7 @@ export class LoginRoutes {
       return;
     }
     const host = header(req, 'host') ?? '';
+    this.deps.signOut?.(req);
     res.writeHead(303, {
       ...SECURITY_HEADERS,
       location: '/',

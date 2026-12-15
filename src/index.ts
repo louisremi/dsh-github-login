@@ -1,6 +1,7 @@
 import { type RawConfig, resolveConfig } from './config.ts';
 import type { Logger, PluginContext } from './context.ts';
 import { GitHubOAuthClient } from './github.ts';
+import { SessionPeers } from './peers.ts';
 import { CALLBACK_PATH, LOGIN_PATH, LOGOUT_PATH, LoginRoutes, STATUS_PATH } from './routes.ts';
 import { BrowserSessions, CREDENTIAL_KEY, loadSigningKey } from './session.ts';
 
@@ -73,11 +74,15 @@ export async function apply(ctx: PluginContext, raw?: RawConfig): Promise<void> 
   }
 
   const sessions = new BrowserSessions(key, config);
-  const peer = ctx.connection.createPeer({ principal: { kind: 'owner' } });
+  // dsh disposes these Peers with this plugin's context on unload.
+  const peers = new SessionPeers(() => ctx.connection.createPeer({ principal: { kind: 'owner' } }));
   ctx.effect(
     () =>
       ctx.connection.authentication.register({
-        authenticate: (request) => (sessions.verify(request) === undefined ? undefined : peer),
+        authenticate: (request) => {
+          const session = sessions.verifySession(request);
+          return session === undefined ? undefined : peers.get(session.key, session.exp);
+        },
       }),
     'github-login: authentication provider',
   );
@@ -92,6 +97,10 @@ export async function apply(ctx: PluginContext, raw?: RawConfig): Promise<void> 
     config,
     github,
     sessions,
+    signOut: (req) => {
+      const session = sessions.verifySession({ headers: req.headers });
+      if (session !== undefined) peers.end(session.key);
+    },
     authorize: (request, policy) => ctx.bail(ctx.webServer, 'webserver/authorize', request, policy),
     authenticate: (request) => ctx.connection.authentication.authenticate(request),
     logger,

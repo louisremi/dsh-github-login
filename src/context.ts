@@ -52,8 +52,16 @@ export interface AuthenticationRequest {
   socket?: { readonly destroyed: boolean } | undefined;
 }
 
+/** The members of dsh's `PeerScope` this plugin uses. */
+export interface PeerScope {
+  /** Aborted once dsh disposes the Peer. */
+  readonly signal: AbortSignal;
+  dispose(): Promise<void>;
+}
+
 export interface ConnectionService {
-  createPeer(options: { principal: { kind: 'owner' } }): unknown;
+  /** A new Peer, disposed with the Context that read `ctx.connection` (the plugin's). */
+  createPeer(options: { principal: { kind: 'owner' } }): PeerScope;
   authentication: {
     register(provider: AuthenticationProvider): () => Promise<void>;
     authenticate(request: AuthenticationRequest): PeerAdmission;

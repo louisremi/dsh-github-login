@@ -83,6 +83,15 @@ export interface SessionOptions {
   now?: () => number;
 }
 
+/** A verified session: the GitHub account, and what identifies this one cookie. */
+export interface VerifiedSession {
+  login: string;
+  id: number;
+  exp: number;
+  /** The cookie's signature: unique to each issued session. */
+  key: string;
+}
+
 export class BrowserSessions {
   private readonly authority: string;
   private readonly secure: boolean;
@@ -134,6 +143,11 @@ export class BrowserSessions {
 
   /** The signed-in GitHub login, or undefined. Never throws: dsh calls this on every request. */
   verify(request: { headers: HeadersLike }): string | undefined {
+    return this.verifySession(request)?.login;
+  }
+
+  /** The verified session, or undefined. Never throws. */
+  verifySession(request: { headers: HeadersLike }): VerifiedSession | undefined {
     try {
       if ((header(request.headers, 'host') ?? '').toLowerCase() !== this.authority) {
         return undefined;
@@ -168,7 +182,7 @@ export class BrowserSessions {
       ) {
         return undefined;
       }
-      return payload.login;
+      return { login: payload.login, id: payload.id, exp: payload.exp, key: signature };
     } catch {
       return undefined;
     }
