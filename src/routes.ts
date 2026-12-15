@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ResolvedConfig } from './config.ts';
 import type {
@@ -21,9 +21,10 @@ export const NATIVE_LOGIN_PATH = '/?login=native';
 const STATE_COOKIE = 'dsh-github-state';
 const STATE_COOKIE_PATH = '/auth/github';
 const STATE_TTL_MS = 10 * 60 * 1000;
-const MAX_PENDING = 64;
 
+/** A login in progress, carried by this browser's signed state cookie: no server-side table to flood. */
 interface Pending {
+  state: string;
   codeVerifier: string;
   createdAt: number;
 }
@@ -131,7 +132,8 @@ export function dshCookieNames(host: string): string[] {
 }
 
 export class LoginRoutes {
-  private readonly pending = new Map<string, Pending>();
+  /** Signs state cookies; per process, since a login in progress need not survive a restart. */
+  private readonly stateKey = randomBytes(32);
   private readonly publicHost: string;
   private readonly secure: boolean;
   private readonly redirectUri: string;
@@ -156,16 +158,23 @@ export class LoginRoutes {
     return `${STATE_COOKIE}=${value}; Max-Age=${maxAgeSeconds}; Path=${STATE_COOKIE_PATH}; HttpOnly; SameSite=Lax${this.secure ? '; Secure' : ''}`;
   }
 
-  private prune(): void {
-    const cutoff = this.now() - STATE_TTL_MS;
-    for (const [state, entry] of this.pending) {
-      if (entry.createdAt < cutoff) this.pending.delete(state);
-    }
-    while (this.pending.size >= MAX_PENDING) {
-      const oldest = this.pending.keys().next().value;
-      if (oldest === undefined) break;
-      this.pending.delete(oldest);
-    }
+  private signState(body: string): string {
+    return createHmac('sha256', this.stateKey).update(body).digest('base64url');
+  }
+
+  /** `<state>.<code_verifier>.<createdAt>.<HMAC>`: base64url parts, so `.` never occurs inside one. */
+  private sealPending(entry: Pending): string {
+    const body = `${entry.state}.${entry.codeVerifier}.${entry.createdAt}`;
+    return `${body}.${this.signState(body)}`;
+  }
+
+  private openPending(value: string): Pending | undefined {
+    const parts = value.split('.');
+    const [state, codeVerifier, createdAt, mac] = parts;
+    if (parts.length !== 4 || !state || !codeVerifier || !createdAt || !mac) return undefined;
+    if (!/^\d+$/u.test(createdAt)) return undefined;
+    if (!sameToken(mac, this.signState(`${state}.${codeVerifier}.${createdAt}`))) return undefined;
+    return { state, codeVerifier, createdAt: Number(createdAt) };
   }
 
   private wrongHost(res: ServerResponse, headOnly = false): void {
@@ -218,22 +227,20 @@ export class LoginRoutes {
       this.wrongHost(res, req.method === 'HEAD');
       return;
     }
-    this.prune();
-    const state = randomToken();
     const entry: Pending = {
+      state: randomToken(),
       codeVerifier: randomToken(48),
       createdAt: this.now(),
     };
     const location = this.deps.github.authorizationUrl({
       redirectUri: this.redirectUri,
-      state,
+      state: entry.state,
       codeVerifier: entry.codeVerifier,
     });
-    this.pending.set(state, entry);
     res.writeHead(302, {
       ...SECURITY_HEADERS,
       location,
-      'set-cookie': this.stateCookie(state, STATE_TTL_MS / 1000),
+      'set-cookie': this.stateCookie(this.sealPending(entry), STATE_TTL_MS / 1000),
     });
     res.end();
   };
@@ -250,14 +257,13 @@ export class LoginRoutes {
     }
     const url = new URL(req.url ?? '/', 'http://callback.invalid');
     const state = url.searchParams.get('state') ?? '';
-    const cookieState = readCookie(req, STATE_COOKIE) ?? '';
-    // The state must match this browser's cookie (login CSRF) and a pending login (replay).
-    const entry = state === '' ? undefined : this.pending.get(state);
-    if (entry === undefined || cookieState === '' || !sameToken(state, cookieState)) {
+    // The state must match the login this browser started (login CSRF). Every answer
+    // below clears the cookie, and GitHub accepts a code only once (replay).
+    const entry = this.openPending(readCookie(req, STATE_COOKIE) ?? '');
+    if (entry === undefined || state === '' || !sameToken(state, entry.state)) {
       this.denied(res, 'unknown or mismatched state');
       return;
     }
-    this.pending.delete(state);
     if (this.now() - entry.createdAt > STATE_TTL_MS) {
       this.denied(res, 'login took too long');
       return;
@@ -355,7 +361,7 @@ export class LoginRoutes {
     // Top-level OAuth redirect from GitHub carries `Sec-Fetch-Site: cross-site` +
     // `Sec-Fetch-Mode: navigate`, which dsh's default `webserver/authorize` fence rejects.
     // Enforce the Host and Origin checks via `webserver/authorize` without `sec-fetch-site`,
-    // then hand off to `callback` (which enforces `Host`, `state` cookie, single-use map & PKCE).
+    // then hand off to `callback` (which enforces `Host`, the signed `state` cookie & PKCE).
     const dest = header(req, 'sec-fetch-dest');
     if (
       req.method === 'GET' &&

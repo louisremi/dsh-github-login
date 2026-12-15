@@ -68,7 +68,7 @@ async function startLogin(routes: LoginRoutes) {
   const cookies = setCookies(login.headers);
   const stateSetCookie = cookies[0] ?? '';
   const stateCookie = cookiePair(stateSetCookie);
-  assert.match(stateCookie, /^dsh-github-state=.+/u);
+  assert.match(stateCookie, /^dsh-github-state=[\w-]+\.[\w-]+\.\d+\.[\w-]+$/u);
   assert.match(stateSetCookie, /Path=\/auth\/github; HttpOnly; SameSite=Lax; Secure/u);
   const callbackUrl = new URL(github.approve(String(login.headers.location)));
   return {
@@ -88,7 +88,7 @@ test('login redirects to GitHub with PKCE S256, state, and no repo scope', async
   assert.equal(url.searchParams.get('code_challenge_method'), 'S256');
   assert.ok(url.searchParams.get('code_challenge'));
   assert.equal(url.searchParams.get('scope'), null);
-  assert.equal(`dsh-github-state=${url.searchParams.get('state')}`, stateCookie);
+  assert.ok(stateCookie.startsWith(`dsh-github-state=${url.searchParams.get('state')}.`));
 });
 
 test('full OAuth + PKCE login for allowed user sets signed session cookie and discards GitHub token', async () => {
@@ -153,7 +153,7 @@ test('allowlist is enforced case-insensitively and refused users get 403 with re
   }
 });
 
-test('state enforces CSRF cookie binding, single-use replay protection, and 10-minute TTL', async () => {
+test('state enforces CSRF cookie binding, replay protection, integrity, and 10-minute TTL', async () => {
   let now = 1_000_000_000_000;
   const { routes, issued } = await setup({}, { now: () => now });
   const flow = await startLogin(routes);
@@ -173,7 +173,7 @@ test('state enforces CSRF cookie binding, single-use replay protection, and 10-m
     403,
   );
 
-  // Valid pair succeeds once, replay fails.
+  // Valid pair succeeds once; a replay fails (GitHub accepts a code only once).
   assert.equal(
     (
       await call(routes.callback, {
@@ -207,20 +207,36 @@ test('state enforces CSRF cookie binding, single-use replay protection, and 10-m
   );
   assert.equal(issued.length, 1);
 
-  // Pending map caps at 64 entries by evicting the oldest.
-  const firstPending = await startLogin(routes);
-  for (let i = 0; i < 64; i++) {
-    await startLogin(routes);
-  }
+  // A tampered state cookie (here: a later start time to dodge the TTL) is refused.
+  const tampered = await startLogin(routes);
+  const [name, value = ''] = tampered.stateCookie.split('=');
+  const [s, v, , mac] = value.split('.');
   assert.equal(
     (
       await call(routes.callback, {
-        path: firstPending.path,
-        headers: { ...HOST, cookie: firstPending.stateCookie },
+        path: tampered.path,
+        headers: { ...HOST, cookie: `${name}=${s}.${v}.${now + 1}.${mac}` },
       })
     ).status,
     403,
   );
+  assert.equal(issued.length, 1);
+
+  // No shared table: a flood of logins started by others cannot evict this browser's login.
+  const mine = await startLogin(routes);
+  for (let i = 0; i < 200; i++) {
+    await call(routes.login, { path: '/auth/github/login', headers: HOST });
+  }
+  assert.equal(
+    (
+      await call(routes.callback, {
+        path: mine.path,
+        headers: { ...HOST, cookie: mine.stateCookie },
+      })
+    ).status,
+    200,
+  );
+  assert.equal(issued.length, 2);
 });
 
 test('GitHub OAuth errors, HTTP errors, invalid /user payload, and network failures fail closed', async () => {
