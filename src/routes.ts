@@ -272,7 +272,9 @@ export class LoginRoutes {
     }
     const error = url.searchParams.get('error');
     if (error !== null) {
-      this.denied(res, `GitHub returned error=${error}`);
+      // Anyone holding a state cookie can send this parameter: quote it so a
+      // newline or control character cannot forge a log line, and cap its length.
+      this.denied(res, `GitHub returned error=${JSON.stringify(error.slice(0, 100))}`);
       return;
     }
     const code = url.searchParams.get('code');

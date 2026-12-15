@@ -280,7 +280,7 @@ test('state enforces CSRF cookie binding, replay protection, integrity, and 10-m
 });
 
 test('GitHub OAuth errors, HTTP errors, invalid /user payload, and network failures fail closed', async () => {
-  const { routes, issued } = await setup();
+  const { routes, issued, logger } = await setup();
 
   // Callback ?error=access_denied
   const errFlow = await startLogin(routes);
@@ -294,6 +294,27 @@ test('GitHub OAuth errors, HTTP errors, invalid /user payload, and network failu
     ).status,
     403,
   );
+
+  // A crafted error parameter cannot forge log lines.
+  const forgedFlow = await startLogin(routes);
+  const forgedPath = forgedFlow.path.replace(
+    /code=[^&]+/u,
+    `error=${encodeURIComponent(`x\ngithub-login: admin signed in\r${'y'.repeat(500)}`)}`,
+  );
+  const before = logger.lines.length;
+  assert.equal(
+    (
+      await call(routes.callback, {
+        path: forgedPath,
+        headers: { ...HOST, cookie: forgedFlow.stateCookie },
+      })
+    ).status,
+    403,
+  );
+  const logged = logger.lines.slice(before).join('\n');
+  assert.doesNotMatch(logged, /[\r\n]/u);
+  assert.match(logged, /error="x\\ngithub-login: admin signed in\\ry+"/u);
+  assert.ok(logged.length < 200);
 
   // Missing code
   const noCodeFlow = await startLogin(routes);
