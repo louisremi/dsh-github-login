@@ -99,7 +99,7 @@ Cloudflare Tunnel, etc.):
    in Nginx; Caddy does this automatically).
 3. Terminate TLS at the reverse proxy and set `DSH_GITHUB_AUTH_PUBLIC_URL` to
    the `https://...` origin so session and OAuth state cookies receive the
-   `Secure` attribute.
+   `__Host-` prefix and `Secure` attribute.
 4. Keep container healthchecks pointing at loopback (`http://127.0.0.1:<port>/`);
    non-`publicUrl` hosts bypass the GitHub login hook and return dsh's native
    `401`.
@@ -109,20 +109,24 @@ Cloudflare Tunnel, etc.):
 | Route                       | Behaviour                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `GET /` (hook)              | On `DSH_GITHUB_AUTH_PUBLIC_URL`, when unauthenticated and without `?token=`, `?login=qr`, or `?login=native`, enforces `webserver/authorize` and renders a `401` sign-in page with **"Login with GitHub"** and a fallback link to `/?login=native`. Authenticated requests pass through to dsh's `index.html`.                                                                                                                                                                                                                                                                                                                                             |
-| `GET /auth/github/login`    | Verifies `Host` matches `DSH_GITHUB_AUTH_PUBLIC_URL`, creates a PKCE verifier + `state` and keeps them in an HMAC-signed `HttpOnly; SameSite=Lax` `dsh-github-state` cookie (`Path=/auth/github`, 10-minute TTL; no server-side table, so nobody can evict another browser's login), and `302`s to GitHub's authorize endpoint.                                                                                                                                                                                                                                                                                                                            |
+| `GET /auth/github/login`    | Verifies `Host` matches `DSH_GITHUB_AUTH_PUBLIC_URL`, creates a PKCE verifier + `state` and keeps them in an HMAC-signed `HttpOnly; SameSite=Lax` state cookie (`__Host-dsh-github-state` with `Path=/; Secure` on `https:`, `dsh-github-state` with `Path=/auth/github` on `http:`; 10-minute TTL; no server-side table, so nobody can evict another browser's login), and `302`s to GitHub's authorize endpoint.                                                                                                                                                                                                                                         |
 | `GET /auth/github/callback` | Verifies `Host`, the state cookie's signature and age, and a constant-time `state` match against it; exchanges the code with PKCE `code_verifier`, fetches `GET /user`, revokes the GitHub access token (a failed revocation is logged; the token then lasts until it expires), checks the login (and its pinned id) against `DSH_GITHUB_AUTH_ALLOWED_USERS`, and on success sets the session cookie and answers a small same-origin page that refreshes to `/` (a `303` would carry GitHub's cross-site navigation on to `/`, which dsh's request fence refuses). Refusals clear the state cookie and return `403` with retry and `/?login=native` links. |
-| `GET /auth/github/logout`   | Clears `dsh-github-*` plus dsh's `dsh-auth-*` and `dsh-remote-*` cookies in this browser, disposes this session's dsh Peer (ending its live connections), and `303`s to `/`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `POST /auth/github/logout`  | Verifies `Host`, revokes this session cookie in memory until its expiry and disposes its dsh Peer (ending live connections), clears `[__Host-]dsh-github-*` plus dsh's `dsh-auth-*` and `dsh-remote-*` cookies in this browser, and `303`s to `/`.                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `GET /auth/github/status`   | Always registered; returns `{ "enabled": true \| false }` for the Settings UI client half.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 
 ## Sessions & revocation
 
-- Cookie `dsh-github-<base64url(sha256(authority))>`, `HttpOnly; SameSite=Lax;
-  Path=/`, plus `Secure` when `DSH_GITHUB_AUTH_PUBLIC_URL` uses `https:`.
-- Value format: `v1.<base64url JSON { authority, login, id, iat, exp }>.<base64url
+- Cookie `__Host-dsh-github-<base64url(sha256(authority))>` on `https:` origins
+  (`HttpOnly; SameSite=Lax; Path=/; Secure`), or
+  `dsh-github-<base64url(sha256(authority))>` on `http:` origins.
+- Value format: `v1.<base64url JSON { authority, login, id, jti, iat, exp }>.<base64url
   HMAC-SHA256>`.
 - The 32-byte signing key is stored in dsh's credential store under
   `github-login/browser-session`. If an existing record is corrupt, the plugin
   fails closed instead of overwriting it.
+- **Sign out one browser:** `POST /auth/github/logout` clears the browser's
+  cookies, disposes that session's Peer, and revokes the cookie in memory until
+  it expires (in-memory revocations do not survive a restart).
 - **Revoke one user:** remove their username from
   `DSH_GITHUB_AUTH_ALLOWED_USERS` and restart `dsh web` — every request
   re-checks the allowlist.
@@ -132,8 +136,9 @@ Cloudflare Tunnel, etc.):
 ## Sign out in Settings
 
 The plugin ships a classic browser client (`exports["./client"]`) that adds a
-**Sign out** row to **Settings → General** linking to `/auth/github/logout`.
-It stays hidden unless `GET /auth/github/status` returns `{ "enabled": true }`.
+**Sign out** row to **Settings → General** submitting a `POST` form to
+`/auth/github/logout`. It stays hidden unless `GET /auth/github/status` returns
+`{ "enabled": true }`.
 
 ## Development
 

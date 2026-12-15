@@ -30,33 +30,47 @@ async function make(
 const pairOf = (setCookie: string) => setCookie.split(';')[0] ?? '';
 const req = (cookie: string, host = HOST) => ({ headers: { host, cookie } });
 
-test('issue and verify round-trip, with Lax/HttpOnly/Secure attributes', async () => {
+test('issue and verify round-trip, with __Host- prefix and Lax/HttpOnly/Secure attributes on https', async () => {
   const { sessions } = await make();
   const setCookie = sessions.issue('OctoCat', 1);
-  assert.match(setCookie, /^dsh-github-[A-Za-z0-9_-]+=v1\./u);
+  assert.match(setCookie, /^__Host-dsh-github-[A-Za-z0-9_-]+=v1\./u);
   assert.match(setCookie, /; Path=\/; HttpOnly; SameSite=Lax; Secure; Expires=/u);
   assert.match(setCookie, new RegExp(`Max-Age=${7 * 86_400};`, 'u'));
   assert.equal(sessions.verify(req(pairOf(setCookie))), 'octocat');
-  assert.equal(sessions.cookieName, sessionCookieName(HOST));
+  assert.equal(sessions.cookieName, sessionCookieName(HOST, true));
 });
 
-test('verify accepts Fetch Headers and other cookies around ours', async () => {
+test('two sessions issued in the same millisecond get distinct cookies and keys (jti)', async () => {
+  const fixedNow = 1_700_000_000_000;
+  const { sessions } = await make({ now: () => fixedNow });
+  const a = pairOf(sessions.issue('octocat', 1));
+  const b = pairOf(sessions.issue('octocat', 1));
+  assert.notEqual(a, b);
+  const sa = sessions.verifySession(req(a));
+  const sb = sessions.verifySession(req(b));
+  assert.ok(sa && sb);
+  assert.notEqual(sa.key, sb.key);
+});
+
+test('verify accepts Fetch Headers, case-insensitive records, and rejects array cookie duplicates', async () => {
   const { sessions } = await make();
   const pair = pairOf(sessions.issue('octocat', 1));
   const headers = new Headers({ host: HOST, cookie: `a=1; ${pair}; b=2` });
   assert.equal(sessions.verify({ headers }), 'octocat');
+  assert.equal(sessions.verify({ headers: { Host: HOST, Cookie: `a=1; ${pair}` } }), 'octocat');
+  assert.equal(sessions.verify({ headers: { host: HOST, cookie: [pair, pair] } }), undefined);
 });
 
-test('no Secure attribute on an http public URL', async () => {
+test('no Secure attribute or __Host- prefix on an http public URL', async () => {
   const { sessions } = await make({ publicUrl: 'http://dsh.lan:3080' });
-  assert.doesNotMatch(sessions.issue('octocat', 1), /Secure/u);
-  assert.equal(
-    sessions.verify(req(pairOf(sessions.issue('octocat', 1)), 'dsh.lan:3080')),
-    'octocat',
-  );
+  const setCookie = sessions.issue('octocat', 1);
+  assert.match(setCookie, /^dsh-github-[A-Za-z0-9_-]+=v1\./u);
+  assert.doesNotMatch(setCookie, /__Host-|Secure/u);
+  assert.equal(sessions.cookieName, sessionCookieName('dsh.lan:3080', false));
+  assert.equal(sessions.verify(req(pairOf(setCookie), 'dsh.lan:3080')), 'octocat');
 });
 
-test('tampered payload or signature, malformed values, and duplicates are refused', async () => {
+test('tampered payload or signature, non-canonical base64url, malformed values, and duplicates are refused', async () => {
   const { sessions } = await make();
   const pair = pairOf(sessions.issue('octocat', 1));
   const [name, value] = pair.split('=') as [string, string];
@@ -66,6 +80,16 @@ test('tampered payload or signature, malformed values, and duplicates are refuse
   ).toString('base64url');
   assert.equal(sessions.verify(req(`${name}=${v}.${forgedBody}.${sig}`)), undefined);
   assert.equal(sessions.verify(req(`${name}=${v}.${body}.${sig.slice(0, -2)}AA`)), undefined);
+  // Non-canonical base64url variants (padding, ignored chars, mutated trailing bits) must fail.
+  assert.equal(sessions.verify(req(`${name}=${v}.${body}.${sig}=`)), undefined);
+  assert.equal(sessions.verify(req(`${name}=${v}.${body}.!${sig}`)), undefined);
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  const lastIdx = alphabet.indexOf(sig.at(-1)!);
+  const flippedLast = alphabet[lastIdx ^ 1]!;
+  assert.equal(
+    sessions.verify(req(`${name}=${v}.${body}.${sig.slice(0, -1)}${flippedLast}`)),
+    undefined,
+  );
   assert.equal(sessions.verify(req(`${name}=${v}.${body}`)), undefined);
   assert.equal(sessions.verify(req(`${name}=v2.${body}.${sig}`)), undefined);
   assert.equal(sessions.verify(req(`${pair}; ${pair}`)), undefined);
@@ -98,10 +122,33 @@ test('expiry, future issue time, and over-long lifetimes are refused', async () 
     const body = `v1.${Buffer.from(JSON.stringify(payload)).toString('base64url')}`;
     return `${sessions.cookieName}=${body}.${createHmac('sha256', key).update(body).digest('base64url')}`;
   };
-  const base = { authority: HOST, login: 'octocat', id: 1 };
+  const base = { authority: HOST, login: 'octocat', id: 1, jti: 'test-jti' };
   assert.equal(sessions.verify(req(forge({ ...base, iat: now, exp: now + 2 * DAY }))), undefined);
   assert.equal(sessions.verify(req(forge({ ...base, iat: now + 10, exp: now + 100 }))), undefined);
+  assert.equal(
+    sessions.verify(req(forge({ ...base, id: 0, iat: now, exp: now + 100 }))),
+    undefined,
+  );
+  assert.equal(
+    sessions.verify(req(forge({ ...base, jti: '', iat: now, exp: now + 100 }))),
+    undefined,
+  );
   assert.equal(sessions.verify(req(forge({ ...base, iat: now, exp: now + 100 }))), base.login);
+});
+
+test('revoke() rejects replayed session cookies in memory and pruneRevoked() cleans expired entries', async () => {
+  let now = 1_000_000_000_000;
+  const { sessions } = await make({ now: () => now, days: 1 });
+  const a = pairOf(sessions.issue('octocat', 1));
+  const b = pairOf(sessions.issue('octocat', 1));
+  const sa = sessions.verifySession(req(a));
+  assert.ok(sa);
+  sessions.revoke(sa.key, sa.exp);
+  assert.equal(sessions.verifySession(req(a)), undefined);
+  assert.equal(sessions.verify(req(b)), 'octocat');
+  now += DAY;
+  sessions.pruneRevoked();
+  assert.equal(sessions.verifySession(req(a)), undefined);
 });
 
 test('removing a user from the allowlist immediately revokes their sessions', async () => {
@@ -148,6 +195,13 @@ test('signing key is created once, reused after restart, and corrupt record fail
     kind: 'grant',
     payload: { version: 1, secret: 'abc' },
   });
+
+  const nonCanonical = `${first.toString('base64url')}=`;
+  const corrupt3 = fakeCredentials({
+    kind: 'grant',
+    payload: { version: 1, secret: nonCanonical },
+  });
+  await assert.rejects(loadSigningKey(corrupt3), /invalid signing key/u);
 });
 
 test('clear() expires the cookie', async () => {

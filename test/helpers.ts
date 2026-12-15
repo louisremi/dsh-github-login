@@ -55,7 +55,9 @@ export class MockGitHub {
   /** Numeric account id `GET /user` reports alongside `login`. */
   id = 1;
   tokenError: { status?: number; body: Record<string, unknown> } | undefined;
+  tokenRedirect: string | undefined;
   userError: { status: number; body: Record<string, unknown> } | undefined;
+  userRedirect: string | undefined;
   userPayloadOverride: Record<string, unknown> | undefined;
   /** Status `DELETE /applications/{client_id}/token` answers instead of revoking. */
   revokeError: number | undefined;
@@ -92,6 +94,10 @@ export class MockGitHub {
       for await (const chunk of req) body += chunk;
       const form = new URLSearchParams(body);
       this.tokenRequests.push({ form, headers: req.headers });
+      if (this.tokenRedirect !== undefined) {
+        res.writeHead(307, { location: this.tokenRedirect }).end();
+        return;
+      }
       if (this.tokenError !== undefined) {
         return json(this.tokenError.status ?? 200, this.tokenError.body);
       }
@@ -133,6 +139,10 @@ export class MockGitHub {
 
     if (req.method === 'GET' && url.pathname === '/user') {
       this.userRequests.push({ headers: req.headers });
+      if (this.userRedirect !== undefined) {
+        res.writeHead(307, { location: this.userRedirect }).end();
+        return;
+      }
       if (this.userError !== undefined) {
         return json(this.userError.status, this.userError.body);
       }

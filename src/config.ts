@@ -78,7 +78,7 @@ function list(value: string[] | string | undefined): string[] {
   return items.map((item) => item.trim()).filter((item) => item.length > 0);
 }
 
-function isLoopbackHost(hostname: string): boolean {
+export function isLoopbackHost(hostname: string): boolean {
   const host = hostname.toLowerCase();
   return host === '127.0.0.1' || host === 'localhost' || host === '[::1]';
 }

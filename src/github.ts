@@ -81,16 +81,21 @@ export class GitHubOAuthClient {
         'user-agent': USER_AGENT,
       },
       body: body.toString(),
+      redirect: 'error',
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
     if (!tokenRes.ok) {
+      await tokenRes.body?.cancel();
       throw new Error(`GitHub token exchange failed with HTTP ${tokenRes.status}`);
     }
     const tokenPayload = (await tokenRes.json()) as {
       access_token?: unknown;
       error?: unknown;
       error_description?: unknown;
-    };
+    } | null;
+    if (typeof tokenPayload !== 'object' || tokenPayload === null) {
+      throw new Error('GitHub token exchange returned an invalid JSON payload');
+    }
     if (typeof tokenPayload.error === 'string' && tokenPayload.error !== '') {
       const detail =
         typeof tokenPayload.error_description === 'string' && tokenPayload.error_description !== ''
@@ -128,9 +133,11 @@ export class GitHubOAuthClient {
             'user-agent': USER_AGENT,
           },
           body: JSON.stringify({ access_token: accessToken }),
+          redirect: 'error',
           signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         },
       );
+      await res.body?.cancel();
       if (res.status !== 204) throw new Error(`HTTP ${res.status}`);
     } catch (error) {
       this.warn(
@@ -149,12 +156,17 @@ export class GitHubOAuthClient {
         'x-github-api-version': GITHUB_API_VERSION,
         'user-agent': USER_AGENT,
       },
+      redirect: 'error',
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
     if (!userRes.ok) {
+      await userRes.body?.cancel();
       throw new Error(`GitHub GET /user failed with HTTP ${userRes.status}`);
     }
-    const userPayload = (await userRes.json()) as { login?: unknown; id?: unknown };
+    const userPayload = (await userRes.json()) as { login?: unknown; id?: unknown } | null;
+    if (typeof userPayload !== 'object' || userPayload === null) {
+      throw new Error('GitHub GET /user returned an invalid JSON payload');
+    }
     if (typeof userPayload.login !== 'string' || userPayload.login.trim() === '') {
       throw new Error('GitHub GET /user response did not contain a valid login');
     }

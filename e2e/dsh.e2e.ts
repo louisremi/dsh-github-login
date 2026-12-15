@@ -138,17 +138,21 @@ try {
   assert.equal(nativePage.status, 401);
   assert.match(await nativePage.text(), /dsh-device-pairing/u);
 
-  // Launch-token login still works.
+  // Launch-token login still works and its dsh-auth-* cookie unlocks "/" on publicHost.
   const launchUrlText = /dsh web: (\S+)/u.exec(output)?.[1] ?? '';
   const launchUrl = new URL(launchUrlText);
   const viaToken = await send(`/?token=${launchUrl.searchParams.get('token')}`, nav);
   assert.equal(viaToken.status, 303);
-  assert.ok(pair(viaToken, 'dsh-auth-'));
+  const tokenCookie = pair(viaToken, 'dsh-auth-');
+  assert.ok(tokenCookie);
+  const viaTokenIndex = await send('/', { ...nav, cookie: tokenCookie });
+  assert.equal(viaTokenIndex.status, 200);
+  assert.doesNotMatch(await viaTokenIndex.text(), /Login with GitHub/u);
 
   // Full OAuth + PKCE flow with cross-site callback headers.
   const login = await send('/auth/github/login', nav);
   assert.equal(login.status, 302);
-  const state = pair(login, 'dsh-github-state=');
+  const state = pair(login, '__Host-dsh-github-state=');
   assert.ok(state, 'state cookie');
   const callback = new URL(github.approve(location(login)));
   const done = await send(`${callback.pathname}${callback.search}`, {
@@ -162,7 +166,7 @@ try {
   assert.equal(pair(done, 'dsh-auth-'), undefined, 'launch token is never used');
   assert.equal(github.revoked.length, 1, 'GitHub user access token revoked');
   assert.equal(github.tokens.size, 0);
-  const session = pair(done, 'dsh-github-', 'dsh-github-state=');
+  const session = pair(done, '__Host-dsh-github-', '__Host-dsh-github-state=');
   assert.ok(session, 'plugin session cookie');
 
   // Why the callback is a refresh page and not a 303: a redirect would keep GitHub's
@@ -197,7 +201,7 @@ try {
   github.login = 'intruder';
   const intruderLogin = await send('/auth/github/login', nav);
   assert.equal(intruderLogin.status, 302);
-  const intruderState = pair(intruderLogin, 'dsh-github-state=');
+  const intruderState = pair(intruderLogin, '__Host-dsh-github-state=');
   assert.ok(intruderState);
   const intruderCb = new URL(github.approve(location(intruderLogin)));
   const intruderRes = await send(`${intruderCb.pathname}${intruderCb.search}`, {
@@ -205,13 +209,13 @@ try {
     cookie: intruderState,
   });
   assert.equal(intruderRes.status, 403);
-  assert.equal(pair(intruderRes, 'dsh-github-', 'dsh-github-state='), undefined);
+  assert.equal(pair(intruderRes, '__Host-dsh-github-', '__Host-dsh-github-state='), undefined);
   github.login = 'octocat';
 
   // Someone who registered the pinned login under another account id gets 403 too.
   github.id = 2;
   const squatLogin = await send('/auth/github/login', nav);
-  const squatState = pair(squatLogin, 'dsh-github-state=');
+  const squatState = pair(squatLogin, '__Host-dsh-github-state=');
   assert.ok(squatState);
   const squatCb = new URL(github.approve(location(squatLogin)));
   const squatRes = await send(`${squatCb.pathname}${squatCb.search}`, {
@@ -219,7 +223,7 @@ try {
     cookie: squatState,
   });
   assert.equal(squatRes.status, 403);
-  assert.equal(pair(squatRes, 'dsh-github-', 'dsh-github-state='), undefined);
+  assert.equal(pair(squatRes, '__Host-dsh-github-', '__Host-dsh-github-state='), undefined);
   github.id = 1;
 
   // Undeclared Host gets 403 everywhere.
@@ -236,24 +240,60 @@ try {
     403,
   );
 
-  // Logout clears the session cookie and returns to the 401 GitHub login page.
-  const logout = await send('/auth/github/logout', { ...nav, cookie: session });
+  // Logout requires POST (GET returns 405), revokes the cookie in memory, clears cookies, and 303s to "/".
+  assert.equal((await send('/auth/github/logout', { ...nav, cookie: session })).status, 405);
+  assert.equal(
+    (
+      await send(
+        '/auth/github/logout',
+        { ...crossSiteNav, origin: 'https://evil.test', cookie: session },
+        'POST',
+      )
+    ).status,
+    403,
+  );
+  const logout = await send(
+    '/auth/github/logout',
+    {
+      ...nav,
+      origin: publicUrl,
+      'sec-fetch-site': 'same-origin',
+      'sec-fetch-dest': 'document',
+      cookie: session,
+    },
+    'POST',
+  );
   assert.equal(logout.status, 303);
   assert.equal(location(logout), '/');
-  assert.equal(pair(logout, 'dsh-github-', 'dsh-github-state='), `${session.split('=')[0]}=`);
+  assert.equal(
+    pair(logout, '__Host-dsh-github-', '__Host-dsh-github-state='),
+    `${session.split('=')[0]}=`,
+  );
+  // Replaying the logged-out cookie is refused immediately (in-memory revocation).
+  assert.equal((await send('/', { ...nav, cookie: session })).status, 401);
   const afterLogout = await send('/', nav);
   assert.equal(afterLogout.status, 401);
   assert.match(await afterLogout.text(), /Login with GitHub/u);
 
-  // Restart on the same DSH_HOME: the real credential store hands back the existing
-  // signing key (modifyRecord declining to write), so earlier session cookies still verify.
+  // Mint a fresh active session before restart, then restart on the same DSH_HOME:
+  // the real credential store hands back the existing signing key (modifyRecord declining to write),
+  // so earlier active session cookies still verify.
+  const login2 = await send('/auth/github/login', nav);
+  const state2 = pair(login2, '__Host-dsh-github-state=');
+  assert.ok(state2);
+  const cb2 = new URL(github.approve(location(login2)));
+  const done2 = await send(`${cb2.pathname}${cb2.search}`, { ...crossSiteNav, cookie: state2 });
+  assert.equal(done2.status, 200);
+  const activeSession = pair(done2, '__Host-dsh-github-', '__Host-dsh-github-state=');
+  assert.ok(activeSession);
+
   child.kill('SIGTERM');
   await new Promise((r) => child.once('exit', r));
   child = spawnDsh();
   await boot();
   const restarted = await send('/auth/github/status', { host: publicHost });
   assert.deepEqual(JSON.parse(await restarted.text()), { enabled: true });
-  assert.equal((await send('/', { ...nav, cookie: session })).status, 200);
+  assert.equal((await send('/', { ...nav, cookie: activeSession })).status, 200);
 
   console.log('e2e: ok');
 } catch (error) {

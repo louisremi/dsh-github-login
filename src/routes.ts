@@ -19,6 +19,7 @@ export const LOGOUT_PATH = '/auth/github/logout';
 export const NATIVE_LOGIN_PATH = '/?login=native';
 
 const STATE_COOKIE = 'dsh-github-state';
+const HOST_STATE_COOKIE = '__Host-dsh-github-state';
 const STATE_COOKIE_PATH = '/auth/github';
 const STATE_TTL_MS = 10 * 60 * 1000;
 
@@ -102,14 +103,18 @@ function header(req: IncomingMessage, name: string): string | undefined {
   return Array.isArray(value) ? value[0] : value;
 }
 
-function readCookie(req: IncomingMessage, name: string): string | undefined {
+function readSingleCookie(req: IncomingMessage, name: string): string | undefined {
   const raw = header(req, 'cookie');
   if (raw === undefined) return undefined;
+  let found: string | undefined;
   for (const part of raw.split(';')) {
     const at = part.indexOf('=');
-    if (at !== -1 && part.slice(0, at).trim() === name) return part.slice(at + 1).trim();
+    if (at !== -1 && part.slice(0, at).trim() === name) {
+      if (found !== undefined) return undefined;
+      found = part.slice(at + 1).trim();
+    }
   }
-  return undefined;
+  return found;
 }
 
 function sameToken(a: string, b: string): boolean {
@@ -121,16 +126,21 @@ function sameToken(a: string, b: string): boolean {
 const digest = (text: string) => createHash('sha256').update(text).digest('base64url');
 
 /**
- * Cookies dsh's own sign-in methods set on an HTTP listener (the usual case
- * behind a TLS proxy): the launch-token cookie `dsh-auth-<sha256(host)>` and
- * the QR/pairing cookie `dsh-remote-<sha256(http://host)>`.
+ * Cookies dsh's own sign-in methods set: the launch-token cookie
+ * `dsh-auth-<sha256(host)>` and the QR/pairing cookie `dsh-remote-<sha256(origin)>`
+ * (covering both HTTP behind a TLS proxy and direct HTTPS listeners).
  */
 export function dshCookieNames(host: string): string[] {
-  try {
-    return [`dsh-auth-${digest(host)}`, `dsh-remote-${digest(new URL(`http://${host}`).origin)}`];
-  } catch {
-    return [`dsh-auth-${digest(host)}`];
+  const normalized = host.toLowerCase();
+  const names = [`dsh-auth-${digest(normalized)}`];
+  for (const scheme of ['http', 'https'] as const) {
+    try {
+      names.push(`dsh-remote-${digest(new URL(`${scheme}://${normalized}`).origin)}`);
+    } catch {
+      // Unparseable Host header; fall back to dsh-auth-* only.
+    }
   }
+  return names;
 }
 
 export class LoginRoutes {
@@ -138,6 +148,8 @@ export class LoginRoutes {
   private readonly stateKey = randomBytes(32);
   private readonly publicHost: string;
   private readonly secure: boolean;
+  private readonly stateCookieName: string;
+  private readonly stateCookiePath: string;
   private readonly redirectUri: string;
   private readonly now: () => number;
   private readonly deps: RouteDeps;
@@ -147,6 +159,9 @@ export class LoginRoutes {
     const url = new URL(deps.config.publicUrl);
     this.publicHost = url.host;
     this.secure = url.protocol === 'https:';
+    this.stateCookieName = this.secure ? HOST_STATE_COOKIE : STATE_COOKIE;
+    // RFC 6265bis requires `Path=/` for `__Host-` cookies.
+    this.stateCookiePath = this.secure ? '/' : STATE_COOKIE_PATH;
     this.redirectUri = `${deps.config.publicUrl}${CALLBACK_PATH}`;
     this.now = deps.now ?? Date.now;
   }
@@ -157,7 +172,7 @@ export class LoginRoutes {
   }
 
   private stateCookie(value: string, maxAgeSeconds: number): string {
-    return `${STATE_COOKIE}=${value}; Max-Age=${maxAgeSeconds}; Path=${STATE_COOKIE_PATH}; HttpOnly; SameSite=Lax${this.secure ? '; Secure' : ''}`;
+    return `${this.stateCookieName}=${value}; Max-Age=${maxAgeSeconds}; Path=${this.stateCookiePath}; HttpOnly; SameSite=Lax${this.secure ? '; Secure' : ''}`;
   }
 
   private signState(body: string): string {
@@ -257,16 +272,28 @@ export class LoginRoutes {
       this.wrongHost(res);
       return;
     }
-    const url = new URL(req.url ?? '/', 'http://callback.invalid');
+    const rawUrl = req.url ?? '/';
+    if (!rawUrl.startsWith('/') || rawUrl.startsWith('//')) {
+      this.denied(res, 'invalid callback url');
+      return;
+    }
+    let url: URL;
+    try {
+      url = new URL(rawUrl, this.deps.config.publicUrl);
+    } catch {
+      this.denied(res, 'invalid callback url');
+      return;
+    }
     const state = url.searchParams.get('state') ?? '';
     // The state must match the login this browser started (login CSRF). Every answer
     // below clears the cookie, and GitHub accepts a code only once (replay).
-    const entry = this.openPending(readCookie(req, STATE_COOKIE) ?? '');
+    const entry = this.openPending(readSingleCookie(req, this.stateCookieName) ?? '');
     if (entry === undefined || state === '' || !sameToken(state, entry.state)) {
       this.denied(res, 'unknown or mismatched state');
       return;
     }
-    if (this.now() - entry.createdAt > STATE_TTL_MS) {
+    const now = this.now();
+    if (entry.createdAt > now || now - entry.createdAt > STATE_TTL_MS) {
       this.denied(res, 'login took too long');
       return;
     }
@@ -328,10 +355,14 @@ export class LoginRoutes {
     );
   };
 
-  /** GET /auth/github/logout: clear this plugin's and dsh's cookies, then redirect to `/`. */
+  /** POST /auth/github/logout: revoke this session, clear this plugin's and dsh's cookies, and 303 to `/`. */
   logout = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    if (req.method !== 'GET' && req.method !== 'HEAD') {
-      res.writeHead(405, { allow: 'GET, HEAD' }).end();
+    if (req.method !== 'POST') {
+      res.writeHead(405, { allow: 'POST' }).end();
+      return;
+    }
+    if (!this.hostMatches(req)) {
+      this.wrongHost(res);
       return;
     }
     const host = header(req, 'host') ?? '';
@@ -355,8 +386,8 @@ export class LoginRoutes {
 
   /**
    * `webserver/request` waterfall hook:
-   * 1. Lets GitHub's top-level cross-site navigation redirect reach `/auth/github/callback`
-   *    while still enforcing dsh's Host/Origin request-source fence.
+   * 1. Lets GitHub's (or same-site GHES's) top-level navigation redirect reach
+   *    `/auth/github/callback` while still enforcing dsh's Host/Origin request-source fence.
    * 2. Shows our 401 "Login with GitHub" page on unauthenticated `GET`/`HEAD` `/`
    *    requests to `publicUrl` without colliding with `dsh-client-remote-connection`'s
    *    exact `/` route.
@@ -366,23 +397,44 @@ export class LoginRoutes {
     res: ServerResponse,
     next: () => Promise<void>,
   ): Promise<void> => {
+    const rawUrl = req.url ?? '/';
+    if (!rawUrl.startsWith('/') || rawUrl.startsWith('//')) {
+      await next();
+      return;
+    }
+    const queryAt = rawUrl.indexOf('?');
+    const rawPath = queryAt === -1 ? rawUrl : rawUrl.slice(0, queryAt);
+    const reqHost = header(req, 'host') ?? '';
+    const scheme = (req.socket as { encrypted?: boolean } | undefined)?.encrypted
+      ? 'https'
+      : 'http';
     let url: URL;
     try {
-      url = new URL(req.url ?? '/', 'http://dsh.invalid');
+      url = new URL(rawUrl, reqHost !== '' ? `${scheme}://${reqHost}` : 'http://dsh.invalid');
     } catch {
+      try {
+        url = new URL(rawUrl, 'http://dsh.invalid');
+      } catch {
+        await next();
+        return;
+      }
+    }
+    if (url.pathname !== rawPath) {
       await next();
       return;
     }
 
-    // Top-level OAuth redirect from GitHub carries `Sec-Fetch-Site: cross-site` +
-    // `Sec-Fetch-Mode: navigate`, which dsh's default `webserver/authorize` fence rejects.
-    // Enforce the Host and Origin checks via `webserver/authorize` without `sec-fetch-site`,
-    // then hand off to `callback` (which enforces `Host`, the signed `state` cookie & PKCE).
+    // Top-level OAuth redirect from GitHub (cross-site) or same-site GHES carries
+    // `Sec-Fetch-Site: cross-site|same-site` + `Sec-Fetch-Mode: navigate`, which dsh's
+    // default `webserver/authorize` fence rejects. Enforce Host and Origin via
+    // `webserver/authorize` without `sec-fetch-site`, then hand off to `callback`
+    // (which enforces `Host`, the signed state cookie, and PKCE).
+    const site = header(req, 'sec-fetch-site');
     const dest = header(req, 'sec-fetch-dest');
     if (
       req.method === 'GET' &&
       url.pathname === CALLBACK_PATH &&
-      header(req, 'sec-fetch-site') === 'cross-site' &&
+      (site === 'cross-site' || site === 'same-site') &&
       header(req, 'sec-fetch-mode') === 'navigate' &&
       (dest === undefined || dest === 'document')
     ) {

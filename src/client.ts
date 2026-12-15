@@ -81,20 +81,29 @@ interface GitHubLoginModuleLoader {
           ),
         ),
         h(
-          'a',
+          'form',
           {
-            href: LOGOUT_ROUTE,
-            style: {
-              flex: 'none',
-              padding: '0.375rem 0.75rem',
-              borderRadius: '0.375rem',
-              border: '0.5px solid var(--dsw-alias-border-l2)',
-              color: 'inherit',
-              textDecoration: 'none',
-              fontSize: '0.875em',
-            },
+            method: 'post',
+            action: LOGOUT_ROUTE,
+            style: { margin: 0, flex: 'none' },
           },
-          translate('signOut.action'),
+          h(
+            'button',
+            {
+              type: 'submit',
+              style: {
+                padding: '0.375rem 0.75rem',
+                borderRadius: '0.375rem',
+                border: '0.5px solid var(--dsw-alias-border-l2)',
+                background: 'transparent',
+                color: 'inherit',
+                font: 'inherit',
+                fontSize: '0.875em',
+                cursor: 'pointer',
+              },
+            },
+            translate('signOut.action'),
+          ),
         ),
       );
     }

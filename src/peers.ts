@@ -39,7 +39,8 @@ export class SessionPeers<P extends PeerScope = PeerScope> {
     return this.peers.size;
   }
 
-  private prune(): void {
+  /** Dispose expired Peers and forget any Peers dsh already disposed. */
+  prune(): void {
     const now = this.now();
     for (const [key, { peer, exp }] of this.peers) {
       if (peer.signal.aborted) this.peers.delete(key);
