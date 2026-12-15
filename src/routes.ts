@@ -69,9 +69,9 @@ const PAGE_STYLE = [
 const GITHUB_MARK =
   '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>';
 
-function renderHtml(title: string, body: string): string {
+function renderHtml(title: string, body: string, head = ''): string {
   return (
-    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">${head}` +
     `<title>${escapeHtml(title)}</title><style>${PAGE_STYLE}</style></head>` +
     `<body><main class="card"><h1>${escapeHtml(title)}</h1>${body}</main></body></html>`
   );
@@ -84,13 +84,14 @@ function page(
   body: string,
   extraHeaders: Record<string, string | string[]> = {},
   headOnly = false,
+  head = '',
 ): void {
   res.writeHead(status, {
     ...SECURITY_HEADERS,
     'content-type': 'text/html; charset=utf-8',
     ...extraHeaders,
   });
-  res.end(headOnly ? undefined : renderHtml(title, body));
+  res.end(headOnly ? undefined : renderHtml(title, body, head));
 }
 
 function header(req: IncomingMessage, name: string): string | undefined {
@@ -291,12 +292,19 @@ export class LoginRoutes {
     }
 
     this.deps.logger.info(`github-login: ${identity.login} signed in`);
-    res.writeHead(303, {
-      ...SECURITY_HEADERS,
-      location: '/',
-      'set-cookie': [this.stateCookie('', 0), this.deps.sessions.issue(login)],
-    });
-    res.end();
+    // Not a 303 to `/`: a redirect would continue the navigation that started on
+    // github.com, so the browser would send `/` with `Sec-Fetch-Site: cross-site`
+    // and dsh's `webserver/authorize` fence would answer 403. A refresh issued by
+    // this same-origin page starts a new, same-origin navigation instead.
+    page(
+      res,
+      200,
+      'Signed in',
+      `<p>Signed in as ${escapeHtml(identity.login)}.</p><a class="btn" href="/">Continue to DeepSeek Harness</a>`,
+      { 'set-cookie': [this.stateCookie('', 0), this.deps.sessions.issue(login)] },
+      false,
+      '<meta http-equiv="refresh" content="0;url=/">',
+    );
   };
 
   /** GET /auth/github/logout: clear this plugin's and dsh's cookies, then redirect to `/`. */

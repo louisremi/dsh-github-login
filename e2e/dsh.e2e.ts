@@ -147,14 +147,26 @@ try {
     ...crossSiteNav,
     cookie: state,
   });
-  assert.equal(done.status, 303, await done.text());
-  assert.equal(location(done), '/');
+  const doneHtml = await done.text();
+  assert.equal(done.status, 200, doneHtml);
+  assert.equal(location(done), '');
+  assert.match(doneHtml, /<meta http-equiv="refresh" content="0;url=\/">/u);
   assert.equal(pair(done, 'dsh-auth-'), undefined, 'launch token is never used');
   const session = pair(done, 'dsh-github-', 'dsh-github-state=');
   assert.ok(session, 'plugin session cookie');
 
-  // The real dsh accepts the session cookie on "/", "/api", and owner-gated routes.
-  const index = await send('/', { ...nav, cookie: session });
+  // Why the callback is a refresh page and not a 303: a redirect would keep GitHub's
+  // cross-site navigation going, and dsh's fence refuses a cross-site "/".
+  assert.equal((await send('/', { ...crossSiteNav, cookie: session })).status, 403);
+
+  // The real dsh accepts the session cookie on "/" (as the refresh loads it: same-origin),
+  // "/api", and owner-gated routes.
+  const index = await send('/', {
+    ...nav,
+    'sec-fetch-site': 'same-origin',
+    'sec-fetch-dest': 'document',
+    cookie: session,
+  });
   assert.equal(index.status, 200);
   const html = await index.text();
   assert.match(html, /<html/iu);

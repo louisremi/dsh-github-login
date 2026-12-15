@@ -97,8 +97,11 @@ test('full OAuth + PKCE login for allowed user sets signed session cookie and di
   const authorizeChallenge = new URL(location).searchParams.get('code_challenge');
 
   const res = await call(routes.callback, { path, headers: { ...HOST, cookie: stateCookie } });
-  assert.equal(res.status, 303);
-  assert.equal(res.headers.location, '/');
+  // A same-origin page, not a 303: a redirect would carry GitHub's cross-site navigation on to `/`.
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.location, undefined);
+  assert.match(res.body, /<meta http-equiv="refresh" content="0;url=\/">/u);
+  assert.match(res.body, /href="\/"/u);
 
   const cookies = setCookies(res.headers);
   const session = cookies.find((c) => c.startsWith(`${sessions.cookieName}=`));
@@ -130,7 +133,7 @@ test('allowlist is enforced case-insensitively and refused users get 403 with re
     assert.equal(
       (await call(routes.callback, { path: ok.path, headers: { ...HOST, cookie: ok.stateCookie } }))
         .status,
-      303,
+      200,
     );
 
     github.login = 'intruder';
@@ -178,7 +181,7 @@ test('state enforces CSRF cookie binding, single-use replay protection, and 10-m
         headers: { ...HOST, cookie: other.stateCookie },
       })
     ).status,
-    303,
+    200,
   );
   assert.equal(
     (
@@ -390,8 +393,8 @@ test('requestHook handles cross-site top-level OAuth callback navigation while e
     },
   });
   assert.equal(res.passedThrough, false);
-  assert.equal(res.status, 303);
-  assert.equal(res.headers.location, '/');
+  assert.equal(res.status, 200);
+  assert.match(res.body, /http-equiv="refresh"/u);
   assert.ok(setCookies(res.headers).some((c) => c.startsWith(`${sessions.cookieName}=`)));
   assert.equal(seenHeaders.at(-1)?.['sec-fetch-site'], undefined);
   assert.equal(seenHeaders.at(-1)?.host, 'dsh.example');
