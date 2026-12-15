@@ -1,6 +1,6 @@
 /**
  * Minimal GitHub App OAuth 2.0 + PKCE (S256) client. Zero runtime dependencies.
- * The user access token is used once for `GET /user` and immediately discarded.
+ * The user access token is used once for `GET /user`, then revoked at GitHub.
  */
 import { createHash, randomBytes } from 'node:crypto';
 
@@ -39,12 +39,20 @@ export class GitHubOAuthClient {
   private readonly apiUrl: string;
   private readonly clientId: string;
   private readonly clientSecret: string;
+  private readonly warn: (message: string, detail?: unknown) => void;
 
-  constructor(webUrl: string, apiUrl: string, clientId: string, clientSecret: string) {
+  constructor(
+    webUrl: string,
+    apiUrl: string,
+    clientId: string,
+    clientSecret: string,
+    warn: (message: string, detail?: unknown) => void = () => {},
+  ) {
     this.webUrl = webUrl;
     this.apiUrl = apiUrl;
     this.clientId = clientId;
     this.clientSecret = clientSecret;
+    this.warn = warn;
   }
 
   authorizationUrl(params: AuthorizeParams): string {
@@ -93,11 +101,50 @@ export class GitHubOAuthClient {
     if (typeof tokenPayload.access_token !== 'string' || tokenPayload.access_token.trim() === '') {
       throw new Error('GitHub token exchange response did not contain an access_token');
     }
+    const accessToken = tokenPayload.access_token;
+    try {
+      return await this.fetchIdentity(accessToken);
+    } finally {
+      await this.revoke(accessToken);
+    }
+  }
 
+  /**
+   * Revoke a user access token so it stops working at GitHub at once, instead
+   * of when it expires (about 8 hours for GitHub App user tokens). Best effort:
+   * a failure is reported, never thrown, as the sign-in itself was valid.
+   */
+  private async revoke(accessToken: string): Promise<void> {
+    try {
+      const res = await fetch(
+        `${this.apiUrl}/applications/${encodeURIComponent(this.clientId)}/token`,
+        {
+          method: 'DELETE',
+          headers: {
+            authorization: `Basic ${Buffer.from(`${this.clientId}:${this.clientSecret}`).toString('base64')}`,
+            accept: 'application/vnd.github+json',
+            'content-type': 'application/json',
+            'x-github-api-version': GITHUB_API_VERSION,
+            'user-agent': USER_AGENT,
+          },
+          body: JSON.stringify({ access_token: accessToken }),
+          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        },
+      );
+      if (res.status !== 204) throw new Error(`HTTP ${res.status}`);
+    } catch (error) {
+      this.warn(
+        'github-login: could not revoke the GitHub user access token; it stays valid until it expires:',
+        error instanceof Error ? error.message : error,
+      );
+    }
+  }
+
+  private async fetchIdentity(accessToken: string): Promise<GitHubIdentity> {
     const userRes = await fetch(`${this.apiUrl}/user`, {
       method: 'GET',
       headers: {
-        authorization: `Bearer ${tokenPayload.access_token}`,
+        authorization: `Bearer ${accessToken}`,
         accept: 'application/vnd.github+json',
         'x-github-api-version': GITHUB_API_VERSION,
         'user-agent': USER_AGENT,

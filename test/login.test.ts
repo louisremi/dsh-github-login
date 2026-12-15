@@ -41,7 +41,13 @@ async function setup(
   const issued: string[] = [];
   const routes = new LoginRoutes({
     config: cfg,
-    github: new GitHubOAuthClient(cfg.webUrl, cfg.apiUrl, cfg.clientId, cfg.clientSecret),
+    github: new GitHubOAuthClient(
+      cfg.webUrl,
+      cfg.apiUrl,
+      cfg.clientId,
+      cfg.clientSecret,
+      (message, detail) => logger.warn(message, detail),
+    ),
     sessions: {
       issue(login, id) {
         issued.push(login);
@@ -92,7 +98,7 @@ test('login redirects to GitHub with PKCE S256, state, and no repo scope', async
   assert.ok(stateCookie.startsWith(`dsh-github-state=${url.searchParams.get('state')}.`));
 });
 
-test('full OAuth + PKCE login for allowed user sets signed session cookie and discards GitHub token', async () => {
+test('full OAuth + PKCE login for allowed user sets signed session cookie and revokes GitHub token', async () => {
   const { routes, issued, sessions } = await setup();
   const { stateCookie, path, location } = await startLogin(routes);
   const authorizeChallenge = new URL(location).searchParams.get('code_challenge');
@@ -124,6 +130,44 @@ test('full OAuth + PKCE login for allowed user sets signed session cookie and di
   assert.equal(userReq.headers.accept, 'application/vnd.github+json');
   assert.equal(userReq.headers['x-github-api-version'], '2022-11-28');
   assert.equal(userReq.headers['user-agent'], 'dsh-github-login');
+
+  // The user access token was revoked at GitHub once GET /user answered.
+  const token = String(userReq.headers.authorization).replace('Bearer ', '');
+  assert.equal(github.revoked.at(-1), token);
+  assert.equal(github.tokens.has(token), false);
+});
+
+test('the GitHub token is revoked even when GET /user fails, and a failed revocation only warns', async () => {
+  const { routes, issued, logger } = await setup();
+  github.userError = { status: 500, body: { message: 'boom' } };
+  try {
+    const flow = await startLogin(routes);
+    await call(routes.callback, {
+      path: flow.path,
+      headers: { ...HOST, cookie: flow.stateCookie },
+    });
+  } finally {
+    github.userError = undefined;
+  }
+  assert.equal(github.tokens.size, 0, 'no live token left behind');
+
+  github.revokeError = 500;
+  try {
+    const flow = await startLogin(routes);
+    const res = await call(routes.callback, {
+      path: flow.path,
+      headers: { ...HOST, cookie: flow.stateCookie },
+    });
+    assert.equal(res.status, 200);
+    assert.deepEqual(issued, ['octocat']);
+    assert.match(
+      logger.lines.join('\n'),
+      /could not revoke the GitHub user access token.*HTTP 500/u,
+    );
+  } finally {
+    github.revokeError = undefined;
+    github.tokens.clear();
+  }
 });
 
 test('allowlist is enforced case-insensitively and refused users get 403 with retry and native links', async () => {

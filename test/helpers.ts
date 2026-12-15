@@ -57,10 +57,13 @@ export class MockGitHub {
   tokenError: { status?: number; body: Record<string, unknown> } | undefined;
   userError: { status: number; body: Record<string, unknown> } | undefined;
   userPayloadOverride: Record<string, unknown> | undefined;
+  /** Status `DELETE /applications/{client_id}/token` answers instead of revoking. */
+  revokeError: number | undefined;
   readonly codes = new Map<string, { challenge: string; redirectUri: string }>();
   readonly tokens = new Map<string, { login: string; id: number }>();
   tokenRequests: Array<{ form: URLSearchParams; headers: IncomingMessage['headers'] }> = [];
   userRequests: Array<{ headers: IncomingMessage['headers'] }> = [];
+  revoked: string[] = [];
 
   private server = createServer((req, res) => {
     this.handle(req, res).catch((error) => {
@@ -143,6 +146,21 @@ export class MockGitHub {
         return json(200, this.userPayloadOverride);
       }
       return json(200, { id: account.id, login: account.login, name: 'Test User' });
+    }
+
+    if (req.method === 'DELETE' && url.pathname === `/applications/${this.clientId}/token`) {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      const basic = Buffer.from(`${this.clientId}:${this.clientSecret}`).toString('base64');
+      if (req.headers.authorization !== `Basic ${basic}`) {
+        return json(404, { message: 'Not Found' });
+      }
+      if (this.revokeError !== undefined) return json(this.revokeError, { message: 'nope' });
+      const token = String((JSON.parse(body) as { access_token?: unknown }).access_token ?? '');
+      if (!this.tokens.delete(token)) return json(404, { message: 'Not Found' });
+      this.revoked.push(token);
+      res.writeHead(204).end();
+      return;
     }
 
     res.writeHead(404).end();

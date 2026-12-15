@@ -92,6 +92,7 @@ export async function apply(ctx: PluginContext, raw?: RawConfig): Promise<void> 
     config.apiUrl,
     config.clientId,
     config.clientSecret,
+    (message, detail) => logger.warn(message, detail),
   );
   const routes = new LoginRoutes({
     config,

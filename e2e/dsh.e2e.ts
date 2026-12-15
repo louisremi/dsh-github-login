@@ -160,6 +160,8 @@ try {
   assert.equal(location(done), '');
   assert.match(doneHtml, /<meta http-equiv="refresh" content="0;url=\/">/u);
   assert.equal(pair(done, 'dsh-auth-'), undefined, 'launch token is never used');
+  assert.equal(github.revoked.length, 1, 'GitHub user access token revoked');
+  assert.equal(github.tokens.size, 0);
   const session = pair(done, 'dsh-github-', 'dsh-github-state=');
   assert.ok(session, 'plugin session cookie');
 
