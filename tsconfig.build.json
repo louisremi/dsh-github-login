@@ -8,5 +8,6 @@
     "sourceMap": true,
     "inlineSources": true
   },
-  "include": ["src"]
+  "include": ["src"],
+  "exclude": ["src/client.ts"]
 }

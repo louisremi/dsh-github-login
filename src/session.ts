@@ -2,10 +2,11 @@
  * This plugin's own browser session: a stateless HMAC-SHA256 signed cookie that
  * dsh accepts through a registered `AuthenticationProvider` (`connection.authentication`).
  *
- * Cookie: `dsh-github-<b64url sha256(authority)>=v1.<b64url payload>.<b64url HMAC-SHA256>`,
- * where the payload is `{ authority, login, id, iat, exp }` (times in milliseconds). The signing
- * key lives in dsh's credential store (`github-login/browser-session`): deleting
- * that record and restarting dsh revokes every session.
+ * Cookie: `[__Host-]dsh-github-<b64url sha256(authority)>=v1.<b64url payload>.<b64url HMAC-SHA256>`,
+ * where the payload is `{ authority, login, id, jti, iat, exp }` (times in milliseconds). On `https:`
+ * origins the `__Host-` prefix prevents sibling-subdomain cookie tossing. The signing key lives in
+ * dsh's credential store (`github-login/browser-session`): deleting that record and restarting dsh
+ * revokes every session.
  */
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { type AllowList, isAllowed } from './config.ts';
@@ -14,6 +15,7 @@ import type { CredentialRecord, CredentialStore, HeadersLike } from './context.t
 export const CREDENTIAL_KEY = 'github-login/browser-session';
 const VERSION = 1;
 const SECRET_BYTES = 32;
+const JTI_BYTES = 16;
 const DAY_MS = 86_400_000;
 
 interface Payload {
@@ -21,6 +23,8 @@ interface Payload {
   login: string;
   /** GitHub account id, so a session never outlives a pin added for another account. */
   id: number;
+  /** Per-session random id so two sessions minted in the same millisecond never share a key. */
+  jti: string;
   iat: number;
   exp: number;
 }
@@ -38,7 +42,7 @@ function readSecret(record: CredentialRecord | undefined): Buffer | undefined {
     throw new Error(`credential ${CREDENTIAL_KEY} has an unsupported format`);
   }
   const secret = Buffer.from(payload.secret, 'base64url');
-  if (secret.byteLength !== SECRET_BYTES) {
+  if (secret.byteLength !== SECRET_BYTES || secret.toString('base64url') !== payload.secret) {
     throw new Error(`credential ${CREDENTIAL_KEY} holds an invalid signing key`);
   }
   return secret;
@@ -67,13 +71,25 @@ function header(headers: HeadersLike, name: string): string | undefined {
   if (typeof (headers as Headers).get === 'function') {
     return (headers as Headers).get(name) ?? undefined;
   }
-  const value = (headers as Record<string, string | readonly string[] | undefined>)[name];
-  return typeof value === 'string' ? value : value?.[0];
+  const record = headers as Record<string, string | readonly string[] | undefined>;
+  const lower = name.toLowerCase();
+  let value = record[lower];
+  if (value === undefined) {
+    for (const [k, v] of Object.entries(record)) {
+      if (k.toLowerCase() === lower) {
+        value = v;
+        break;
+      }
+    }
+  }
+  if (typeof value === 'string') return value;
+  if (value === undefined) return undefined;
+  return lower === 'cookie' ? value.join('; ') : value[0];
 }
 
-/** The cookie name for an authority (`host[:port]`, lower case). */
-export function sessionCookieName(authority: string): string {
-  return `dsh-github-${createHash('sha256').update(authority).digest('base64url')}`;
+/** The cookie name for an authority (`host[:port]`, lower case); `__Host-` prefixed on `https:`. */
+export function sessionCookieName(authority: string, secure = false): string {
+  return `${secure ? '__Host-' : ''}dsh-github-${createHash('sha256').update(authority).digest('base64url')}`;
 }
 
 export interface SessionOptions {
@@ -102,6 +118,8 @@ export class BrowserSessions {
   private readonly now: () => number;
   private readonly key: Buffer;
   private readonly options: SessionOptions;
+  /** Signed-out session keys kept until their expiry so replayed cookies cannot resurrect a Peer. */
+  private readonly revoked = new Map<string, number>();
   readonly cookieName: string;
 
   constructor(key: Buffer, options: SessionOptions) {
@@ -112,7 +130,7 @@ export class BrowserSessions {
     this.secure = url.protocol === 'https:';
     this.lifetimeMs = options.sessionDays * DAY_MS;
     this.now = options.now ?? Date.now;
-    this.cookieName = sessionCookieName(this.authority);
+    this.cookieName = sessionCookieName(this.authority, this.secure);
   }
 
   private sign(body: string): Buffer {
@@ -131,6 +149,7 @@ export class BrowserSessions {
       authority: this.authority,
       login: login.toLowerCase(),
       id,
+      jti: randomBytes(JTI_BYTES).toString('base64url'),
       iat,
       exp,
     };
@@ -142,6 +161,20 @@ export class BrowserSessions {
   /** Set-Cookie that drops this browser's session. */
   clear(): string {
     return `${this.cookieName}=; ${this.attributes(0)}`;
+  }
+
+  /** Revoke a verified session in memory until it expires so replaying its cookie fails. */
+  revoke(key: string, exp: number): void {
+    this.pruneRevoked();
+    if (exp > this.now()) this.revoked.set(key, exp);
+  }
+
+  /** Drop expired entries from the in-memory revocation table. */
+  pruneRevoked(): void {
+    const now = this.now();
+    for (const [key, exp] of this.revoked) {
+      if (exp <= now) this.revoked.delete(key);
+    }
   }
 
   /** The signed-in GitHub login, or undefined. Never throws: dsh calls this on every request. */
@@ -165,17 +198,33 @@ export class BrowserSessions {
       if (parts.length !== 3 || version !== `v${VERSION}` || !encoded || !signature) {
         return undefined;
       }
-      const supplied = Buffer.from(signature, 'base64url');
-      const expected = this.sign(`${version}.${encoded}`);
-      if (supplied.byteLength !== expected.byteLength || !timingSafeEqual(supplied, expected)) {
+      // Compare canonical base64url strings directly so non-base64url noise or
+      // trailing-bit variants cannot pass verification and forge distinct session keys.
+      const expected = this.sign(`${version}.${encoded}`).toString('base64url');
+      const suppliedBuf = Buffer.from(signature);
+      const expectedBuf = Buffer.from(expected);
+      if (
+        suppliedBuf.byteLength !== expectedBuf.byteLength ||
+        !timingSafeEqual(suppliedBuf, expectedBuf)
+      ) {
         return undefined;
       }
-      const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as Payload;
       const now = this.now();
+      const revokedUntil = this.revoked.get(expected);
+      if (revokedUntil !== undefined) {
+        if (revokedUntil > now) return undefined;
+        this.revoked.delete(expected);
+      }
+      const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as Payload;
       if (
+        typeof payload !== 'object' ||
+        payload === null ||
         payload.authority !== this.authority ||
         typeof payload.login !== 'string' ||
         !Number.isSafeInteger(payload.id) ||
+        payload.id <= 0 ||
+        typeof payload.jti !== 'string' ||
+        payload.jti.length === 0 ||
         !Number.isSafeInteger(payload.iat) ||
         !Number.isSafeInteger(payload.exp) ||
         payload.iat > now ||
@@ -185,7 +234,7 @@ export class BrowserSessions {
       ) {
         return undefined;
       }
-      return { login: payload.login, id: payload.id, exp: payload.exp, key: signature };
+      return { login: payload.login, id: payload.id, exp: payload.exp, key: expected };
     } catch {
       return undefined;
     }

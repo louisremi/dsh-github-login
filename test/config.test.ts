@@ -329,7 +329,14 @@ test('apply registers only /auth/github/status (enabled: false) when not configu
   assert.ok(statusHandler);
   const res = await call(statusHandler, { path: '/auth/github/status' });
   assert.equal(res.status, 200);
+  assert.equal(res.headers['x-content-type-options'], 'nosniff');
   assert.deepEqual(JSON.parse(res.body), { enabled: false });
+  const headRes = await call(statusHandler, { path: '/auth/github/status', method: 'HEAD' });
+  assert.equal(headRes.status, 200);
+  assert.equal(headRes.body, '');
+  const postRes = await call(statusHandler, { path: '/auth/github/status', method: 'POST' });
+  assert.equal(postRes.status, 405);
+  assert.equal(postRes.headers.allow, 'GET, HEAD');
 });
 
 test('apply fails closed and logs an error when the config is invalid', async () => {
@@ -398,14 +405,35 @@ test('apply registers anonymous /auth/github/* routes, one owner provider, and t
   assert.ok(fresh !== undefined && fresh !== peer);
   assert.equal(fresh, peers.at(-1));
 
-  // Sign-out disposes that session's Peer only.
+  // Sign-out disposes that session's Peer and revokes its cookie so replay cannot resurrect a Peer.
   const logout = await call(routes.get('/auth/github/logout')!.handler, {
     path: '/auth/github/logout',
+    method: 'POST',
     headers: { host: 'dsh.example', cookie },
   });
   assert.equal(logout.status, 303);
   assert.equal((fresh as PeerScope).signal.aborted, true);
   assert.equal((otherPeer as PeerScope).signal.aborted, false);
+  assert.equal(authenticate({ host: 'dsh.example', cookie }), undefined);
+  assert.equal(authenticate({ host: 'dsh.example', cookie: other }), otherPeer);
+});
+
+test('apply warns when publicUrl uses plain http on a non-loopback host', async () => {
+  const lan = fakeCtx(fakeCredentials());
+  await apply(lan.ctx, {
+    ...configured(),
+    publicUrl: 'http://dsh.lan:3080',
+    allowedUsers: ['octocat:1'],
+  });
+  assert.match(lan.logger.lines.join('\n'), /uses plain http:/u);
+
+  const local = fakeCtx(fakeCredentials());
+  await apply(local.ctx, {
+    ...configured(),
+    publicUrl: 'http://127.0.0.1:3080',
+    allowedUsers: ['octocat:1'],
+  });
+  assert.doesNotMatch(local.logger.lines.join('\n'), /uses plain http:/u);
 });
 
 test('apply warns about allowlist entries not pinned to a GitHub account id', async () => {

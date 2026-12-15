@@ -20,6 +20,18 @@ test('expired sessions have their Peer disposed and forgotten', () => {
   assert.equal(peers.size, 1);
 });
 
+test('prune() disposes expired Peers even when no new get() arrives', () => {
+  let now = 1_000;
+  const peers = new SessionPeers(fakePeer, () => now);
+  const short = peers.get('short', 2_000);
+  const long = peers.get('long', 9_000);
+  now = 2_000;
+  peers.prune();
+  assert.equal(short.signal.aborted, true);
+  assert.equal(long.signal.aborted, false);
+  assert.equal(peers.size, 1);
+});
+
 test('end() disposes one session and ignores unknown keys', () => {
   const peers = new SessionPeers(fakePeer);
   const a = peers.get('a', Number.MAX_SAFE_INTEGER);

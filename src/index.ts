@@ -1,4 +1,4 @@
-import { type RawConfig, resolveConfig } from './config.ts';
+import { isLoopbackHost, type RawConfig, resolveConfig } from './config.ts';
 import type { Logger, PluginContext } from './context.ts';
 import { GitHubOAuthClient } from './github.ts';
 import { SessionPeers } from './peers.ts';
@@ -9,6 +9,9 @@ export const name = 'github-login';
 
 /** Services needed before the routes and authentication provider can be registered (dsh 0.2.3+). */
 export const inject = ['webServer', 'connection', 'connection.authentication', 'credentials'];
+
+/** Interval for disposing expired live Peers and pruning the in-memory logout deny-list. */
+const PRUNE_INTERVAL_MS = 60_000;
 
 const consoleLogger: Logger = {
   info: (...args) => console.log(...args),
@@ -34,9 +37,17 @@ export async function apply(ctx: PluginContext, raw?: RawConfig): Promise<void> 
         kind: 'exact',
         path: STATUS_PATH,
         auth: 'anonymous',
-        handler: (_req, res) => {
-          res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-          res.end(JSON.stringify({ enabled }));
+        handler: (req, res) => {
+          if (req.method !== 'GET' && req.method !== 'HEAD') {
+            res.writeHead(405, { allow: 'GET, HEAD' }).end();
+            return;
+          }
+          res.writeHead(200, {
+            'content-type': 'application/json',
+            'cache-control': 'no-store',
+            'x-content-type-options': 'nosniff',
+          });
+          res.end(req.method === 'HEAD' ? undefined : JSON.stringify({ enabled }));
         },
       }),
     `github-login: ${STATUS_PATH}`,
@@ -53,6 +64,13 @@ export async function apply(ctx: PluginContext, raw?: RawConfig): Promise<void> 
   }
 
   const { config } = result;
+  const parsedPublic = new URL(config.publicUrl);
+  if (parsedPublic.protocol !== 'https:' && !isLoopbackHost(parsedPublic.hostname)) {
+    logger.warn(
+      `github-login: DSH_GITHUB_AUTH_PUBLIC_URL (${config.publicUrl}) uses plain http:; ` +
+        'session and OAuth state cookies will not carry the Secure attribute or __Host- prefix',
+    );
+  }
   const unpinned = [...config.allowedUsers].filter(([, id]) => id === undefined);
   if (unpinned.length > 0) {
     // A GitHub login can be renamed and the freed name registered by someone else.
@@ -87,6 +105,15 @@ export async function apply(ctx: PluginContext, raw?: RawConfig): Promise<void> 
     'github-login: authentication provider',
   );
 
+  ctx.effect(() => {
+    const timer = setInterval(() => {
+      peers.prune();
+      sessions.pruneRevoked();
+    }, PRUNE_INTERVAL_MS);
+    timer.unref();
+    return () => clearInterval(timer);
+  }, 'github-login: session prune timer');
+
   const github = new GitHubOAuthClient(
     config.webUrl,
     config.apiUrl,
@@ -100,7 +127,10 @@ export async function apply(ctx: PluginContext, raw?: RawConfig): Promise<void> 
     sessions,
     signOut: (req) => {
       const session = sessions.verifySession({ headers: req.headers });
-      if (session !== undefined) peers.end(session.key);
+      if (session !== undefined) {
+        sessions.revoke(session.key, session.exp);
+        peers.end(session.key);
+      }
     },
     authorize: (request, policy) => ctx.bail(ctx.webServer, 'webserver/authorize', request, policy),
     authenticate: (request) => ctx.connection.authentication.authenticate(request),
