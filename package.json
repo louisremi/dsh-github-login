@@ -1,6 +1,6 @@
 {
   "name": "@louisremi/dsh-github-login",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "DeepSeek Harness plugin: sign in to dsh web with a Login with GitHub button for an allowlisted set of GitHub users, next to dsh's own token and remote login.",
   "keywords": [
     "deepseek-harness",
