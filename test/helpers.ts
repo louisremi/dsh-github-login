@@ -5,7 +5,11 @@ import { parseAllowList, type ResolvedConfig } from '../src/config.ts';
 import type { CredentialRecord, CredentialStore, Logger, WebRequestHook } from '../src/context.ts';
 import { CREDENTIAL_KEY } from '../src/session.ts';
 
-/** An in-memory stand-in for dsh's credential provider (`modifyRecord` only). */
+/**
+ * An in-memory stand-in for dsh's credential provider (`modifyRecord` only),
+ * with its contract: `mutate` returning `undefined` leaves the record and
+ * resolves to the current one. e2e/dsh.e2e.ts checks the real store on restart.
+ */
 export function fakeCredentials(initial?: CredentialRecord): CredentialStore & {
   records: Map<string, CredentialRecord>;
 } {

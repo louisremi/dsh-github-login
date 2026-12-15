@@ -29,33 +29,45 @@ writeFileSync(
 );
 
 const github = await new MockGitHub().start();
-const child = spawn(
-  'dsh',
-  ['web', '--patch', patch, '--no-open', '--port', String(port), '--trusted-host', publicHost],
-  {
-    env: {
-      ...process.env,
-      DSH_HOME: home,
-      HOME: work,
-      DSH_TELEMETRY_DISABLED: '1',
-      DSH_GITHUB_AUTH_CLIENT_ID: github.clientId,
-      DSH_GITHUB_AUTH_CLIENT_SECRET_FILE: join(work, 'secret'),
-      DSH_GITHUB_AUTH_PUBLIC_URL: publicUrl,
-      DSH_GITHUB_AUTH_ALLOWED_USERS: 'OctoCat:1',
-      DSH_GITHUB_AUTH_WEB_URL: github.baseUrl,
-      DSH_GITHUB_AUTH_API_URL: github.baseUrl,
+const spawnDsh = () =>
+  spawn(
+    'dsh',
+    ['web', '--patch', patch, '--no-open', '--port', String(port), '--trusted-host', publicHost],
+    {
+      env: {
+        ...process.env,
+        DSH_HOME: home,
+        HOME: work,
+        DSH_TELEMETRY_DISABLED: '1',
+        DSH_GITHUB_AUTH_CLIENT_ID: github.clientId,
+        DSH_GITHUB_AUTH_CLIENT_SECRET_FILE: join(work, 'secret'),
+        DSH_GITHUB_AUTH_PUBLIC_URL: publicUrl,
+        DSH_GITHUB_AUTH_ALLOWED_USERS: 'OctoCat:1',
+        DSH_GITHUB_AUTH_WEB_URL: github.baseUrl,
+        DSH_GITHUB_AUTH_API_URL: github.baseUrl,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
     },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  },
-);
+  );
 
+let child = spawnDsh();
 let output = '';
-child.stdout.on('data', (d) => {
-  output += d;
-});
-child.stderr.on('data', (d) => {
-  output += d;
-});
+
+/** Boot `dsh web` (again, with the same DSH_HOME) and wait until it serves. */
+async function boot(): Promise<void> {
+  output = '';
+  child.stdout.on('data', (d) => {
+    output += d;
+  });
+  child.stderr.on('data', (d) => {
+    output += d;
+  });
+  for (let i = 0; ; i++) {
+    if (output.includes('dsh web: http')) break;
+    if (child.exitCode !== null || i > 120) throw new Error(`dsh web did not start:\n${output}`);
+    await new Promise((r) => setTimeout(r, 500));
+  }
+}
 
 const nav = { host: publicHost, accept: 'text/html', 'sec-fetch-mode': 'navigate' };
 const crossSiteNav = {
@@ -95,11 +107,7 @@ const pair = (res: Reply, name: string, except?: string) => {
 };
 
 try {
-  for (let i = 0; ; i++) {
-    if (output.includes('dsh web: http')) break;
-    if (child.exitCode !== null || i > 120) throw new Error(`dsh web did not start:\n${output}`);
-    await new Promise((r) => setTimeout(r, 500));
-  }
+  await boot();
 
   // Every plugin activates cleanly with no exact-route collision on "/".
   assert.doesNotMatch(output, /did not activate|duplicate exact route/u);
@@ -234,6 +242,16 @@ try {
   const afterLogout = await send('/', nav);
   assert.equal(afterLogout.status, 401);
   assert.match(await afterLogout.text(), /Login with GitHub/u);
+
+  // Restart on the same DSH_HOME: the real credential store hands back the existing
+  // signing key (modifyRecord declining to write), so earlier session cookies still verify.
+  child.kill('SIGTERM');
+  await new Promise((r) => child.once('exit', r));
+  child = spawnDsh();
+  await boot();
+  const restarted = await send('/auth/github/status', { host: publicHost });
+  assert.deepEqual(JSON.parse(await restarted.text()), { enabled: true });
+  assert.equal((await send('/', { ...nav, cookie: session })).status, 200);
 
   console.log('e2e: ok');
 } catch (error) {

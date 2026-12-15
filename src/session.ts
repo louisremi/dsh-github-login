@@ -50,6 +50,9 @@ export async function loadSigningKey(credentials: CredentialStore): Promise<Buff
     kind: 'grant',
     payload: { version: VERSION, secret: randomBytes(SECRET_BYTES).toString('base64url') },
   };
+  // dsh's CredentialProvider.modifyRecord contract: returning `undefined` from
+  // `mutate` leaves the entry untouched and resolves to the current record. So an
+  // existing key is returned as is, without rewriting the credentials file.
   const stored = await credentials.modifyRecord(CREDENTIAL_KEY, async (current) => {
     if (current === undefined) return fresh;
     readSecret(current); // a corrupt record fails start-up instead of being overwritten
