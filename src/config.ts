@@ -106,13 +106,27 @@ function parseEndpointUrl(value: string, name: string, requireHttpsUnlessLoopbac
 }
 
 /**
+ * Inline secrets taken out of an environment, so a later apply in the same
+ * process (a Cordis config reload or plugin restart) still finds them.
+ */
+const takenSecrets = new WeakMap<Env, string>();
+
+/** Remove `DSH_GITHUB_AUTH_CLIENT_SECRET` from `env`, remembering it for later calls. */
+function takeInlineSecret(env: Env): string | undefined {
+  const value = env.DSH_GITHUB_AUTH_CLIENT_SECRET;
+  delete env.DSH_GITHUB_AUTH_CLIENT_SECRET;
+  if (value !== undefined) takenSecrets.set(env, value);
+  return takenSecrets.get(env);
+}
+
+/**
  * Resolve the configuration from the patch values and the environment.
  * Reading the client secret always deletes `DSH_GITHUB_AUTH_CLIENT_SECRET`
- * from `env` so agent subprocesses, which inherit dsh's environment, never see it.
+ * from `env` so agent subprocesses, which inherit dsh's environment, never see it;
+ * the value is kept in memory for the next call with the same `env`.
  */
 export function resolveConfig(raw: RawConfig | undefined, env: Env = process.env): ConfigResult {
-  const inlineSecret = env.DSH_GITHUB_AUTH_CLIENT_SECRET;
-  delete env.DSH_GITHUB_AUTH_CLIENT_SECRET;
+  const inlineSecret = takeInlineSecret(env);
 
   const clientId = (raw?.clientId ?? env.DSH_GITHUB_AUTH_CLIENT_ID ?? '').trim();
   if (clientId === '') {

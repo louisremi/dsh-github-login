@@ -47,16 +47,16 @@ Environment variables (or the matching camelCase keys in the plugin's Cordis
 config: `clientId`, `clientSecretFile`, `publicUrl`, `allowedUsers`,
 `sessionDays`, `webUrl`, `apiUrl`):
 
-| Variable                             | Required | Meaning                                                                                                                                                           |
-| ------------------------------------ | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `DSH_GITHUB_AUTH_CLIENT_ID`          | yes      | GitHub App Client ID. Empty or unset leaves the plugin inert.                                                                                                     |
-| `DSH_GITHUB_AUTH_CLIENT_SECRET_FILE` | yes¹     | Path to a file holding the GitHub App Client Secret (recommended, e.g. a Docker secret).                                                                          |
-| `DSH_GITHUB_AUTH_CLIENT_SECRET`      | yes¹     | Inline fallback for the Client Secret. Always deleted from `process.env` at startup so agent subprocesses never inherit it.                                       |
-| `DSH_GITHUB_AUTH_PUBLIC_URL`         | yes      | External origin as browsers see dsh, e.g. `https://dsh.example.com` (no path, query, fragment, or trailing slash). Callback URL is `<this>/auth/github/callback`. |
-| `DSH_GITHUB_AUTH_ALLOWED_USERS`      | yes      | Comma- or whitespace-separated GitHub usernames allowed to sign in (case-insensitive), each best written `login:id` (see below). Empty fails closed.              |
-| `DSH_GITHUB_AUTH_SESSION_DAYS`       | no       | Session lifetime in whole days (`1`–`365`, default `7`).                                                                                                          |
-| `DSH_GITHUB_AUTH_WEB_URL`            | no       | GitHub web base URL (default `https://github.com`). Must use `https:` except on loopback (`127.0.0.1`, `localhost`, `[::1]`) for offline tests.                   |
-| `DSH_GITHUB_AUTH_API_URL`            | no       | GitHub REST API base URL (default `https://api.github.com`). Must use `https:` except on loopback for offline tests.                                              |
+| Variable                             | Required | Meaning                                                                                                                                                                         |
+| ------------------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DSH_GITHUB_AUTH_CLIENT_ID`          | yes      | GitHub App Client ID. Empty or unset leaves the plugin inert.                                                                                                                   |
+| `DSH_GITHUB_AUTH_CLIENT_SECRET_FILE` | yes¹     | Path to a file holding the GitHub App Client Secret (recommended, e.g. a Docker secret).                                                                                        |
+| `DSH_GITHUB_AUTH_CLIENT_SECRET`      | yes¹     | Inline fallback for the Client Secret. Always deleted from `process.env` at startup so agent subprocesses never inherit it (kept in memory, so a config reload still finds it). |
+| `DSH_GITHUB_AUTH_PUBLIC_URL`         | yes      | External origin as browsers see dsh, e.g. `https://dsh.example.com` (no path, query, fragment, or trailing slash). Callback URL is `<this>/auth/github/callback`.               |
+| `DSH_GITHUB_AUTH_ALLOWED_USERS`      | yes      | Comma- or whitespace-separated GitHub usernames allowed to sign in (case-insensitive), each best written `login:id` (see below). Empty fails closed.                            |
+| `DSH_GITHUB_AUTH_SESSION_DAYS`       | no       | Session lifetime in whole days (`1`–`365`, default `7`).                                                                                                                        |
+| `DSH_GITHUB_AUTH_WEB_URL`            | no       | GitHub web base URL (default `https://github.com`). Must use `https:` except on loopback (`127.0.0.1`, `localhost`, `[::1]`) for offline tests.                                 |
+| `DSH_GITHUB_AUTH_API_URL`            | no       | GitHub REST API base URL (default `https://api.github.com`). Must use `https:` except on loopback for offline tests.                                                            |
 
 ### Pin each login to its GitHub account id
 

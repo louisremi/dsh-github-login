@@ -162,6 +162,28 @@ test('webUrl and apiUrl require https except on loopback hosts', () => {
   }
 });
 
+test('an inline secret still resolves when the plugin is applied again in the same process', () => {
+  const env: Record<string, string | undefined> = {
+    ...base,
+    DSH_GITHUB_AUTH_CLIENT_SECRET_FILE: undefined,
+    DSH_GITHUB_AUTH_CLIENT_SECRET: 'inline-secret',
+  };
+  for (let apply = 0; apply < 3; apply++) {
+    const res = resolveConfig(undefined, env);
+    assert.equal(res.kind === 'enabled' && res.config.clientSecret, 'inline-secret');
+    assert.equal('DSH_GITHUB_AUTH_CLIENT_SECRET' in env, false);
+  }
+  // A new value set later in the process replaces the remembered one.
+  env.DSH_GITHUB_AUTH_CLIENT_SECRET = 'rotated';
+  const rotated = resolveConfig(undefined, env);
+  assert.equal(rotated.kind === 'enabled' && rotated.config.clientSecret, 'rotated');
+  // Another environment does not see it.
+  assert.equal(
+    resolveConfig(undefined, { ...base, DSH_GITHUB_AUTH_CLIENT_SECRET_FILE: undefined }).kind,
+    'invalid',
+  );
+});
+
 test('fails closed on an empty allowlist and supports comma/whitespace separators', () => {
   assert.equal(
     resolveConfig(undefined, { ...base, DSH_GITHUB_AUTH_ALLOWED_USERS: ' , \t\n ' }).kind,
