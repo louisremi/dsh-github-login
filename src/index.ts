@@ -13,11 +13,28 @@ export const inject = ['webServer', 'connection', 'connection.authentication', '
 /** Interval for disposing expired live Peers and pruning the in-memory logout deny-list. */
 const PRUNE_INTERVAL_MS = 60_000;
 
-const consoleLogger: Logger = {
-  info: (...args) => console.log(...args),
-  warn: (...args) => console.warn(...args),
-  error: (...args) => console.error(...args),
-};
+/**
+ * Write operator-facing lines to stdout/stderr (matching `dsh web` itself)
+ * while also forwarding to Cordis's `ctx.logger`. In dsh, `ctx.logger` is
+ * always defined but only writes to an in-memory buffer by default, so falling
+ * back to `console` only when `ctx.logger` is absent hides every log line.
+ */
+function createLogger(ctxLogger?: Logger): Logger {
+  return {
+    info: (...args) => {
+      console.log(...args);
+      ctxLogger?.info(...args);
+    },
+    warn: (...args) => {
+      console.warn(...args);
+      ctxLogger?.warn(...args);
+    },
+    error: (...args) => {
+      console.error(...args);
+      ctxLogger?.error(...args);
+    },
+  };
+}
 
 /**
  * Sign in to dsh web with a GitHub App (OAuth 2.0 + PKCE) for an allowlisted
@@ -25,7 +42,7 @@ const consoleLogger: Logger = {
  * Inert until DSH_GITHUB_AUTH_CLIENT_ID is set.
  */
 export async function apply(ctx: PluginContext, raw?: RawConfig): Promise<void> {
-  const logger = ctx.logger ?? consoleLogger;
+  const logger = createLogger(ctx.logger);
   const result = resolveConfig(raw);
   let enabled = false;
 
@@ -54,7 +71,7 @@ export async function apply(ctx: PluginContext, raw?: RawConfig): Promise<void> 
   );
 
   if (result.kind === 'disabled') {
-    logger.info(`github-login: not configured (${result.reason}); dsh's own sign-in only`);
+    logger.info(`github-login: inert (${result.reason}); dsh's own sign-in only`);
     return;
   }
   if (result.kind === 'invalid') {
@@ -149,7 +166,10 @@ export async function apply(ctx: PluginContext, raw?: RawConfig): Promise<void> 
   ctx.effect(() => ctx.on('webserver/request', routes.requestHook), 'github-login: / hook');
 
   enabled = true;
+  const total = config.allowedUsers.size;
+  const pinSummary = unpinned.length === 0 ? 'all pinned' : `${unpinned.length} unpinned`;
   logger.info(
-    `github-login: sign-in enabled at ${config.publicUrl}${LOGIN_PATH} (${config.allowedUsers.size} allowed user${config.allowedUsers.size === 1 ? '' : 's'})`,
+    `github-login: enabled (client id ${config.clientId}, publicUrl ${config.publicUrl}, ` +
+      `${total} allowed user${total === 1 ? '' : 's'}, ${pinSummary})`,
   );
 }
