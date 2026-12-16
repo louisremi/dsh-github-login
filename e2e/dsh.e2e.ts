@@ -29,26 +29,32 @@ writeFileSync(
 );
 
 const github = await new MockGitHub().start();
-const spawnDsh = () =>
-  spawn(
+const spawnDsh = (configured = true) => {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    DSH_HOME: home,
+    HOME: work,
+    DSH_TELEMETRY_DISABLED: '1',
+    DSH_GITHUB_AUTH_CLIENT_SECRET_FILE: join(work, 'secret'),
+    DSH_GITHUB_AUTH_PUBLIC_URL: publicUrl,
+    DSH_GITHUB_AUTH_ALLOWED_USERS: 'OctoCat:1',
+    DSH_GITHUB_AUTH_WEB_URL: github.baseUrl,
+    DSH_GITHUB_AUTH_API_URL: github.baseUrl,
+  };
+  if (configured) {
+    env.DSH_GITHUB_AUTH_CLIENT_ID = github.clientId;
+  } else {
+    delete env.DSH_GITHUB_AUTH_CLIENT_ID;
+  }
+  return spawn(
     'dsh',
     ['web', '--patch', patch, '--no-open', '--port', String(port), '--trusted-host', publicHost],
     {
-      env: {
-        ...process.env,
-        DSH_HOME: home,
-        HOME: work,
-        DSH_TELEMETRY_DISABLED: '1',
-        DSH_GITHUB_AUTH_CLIENT_ID: github.clientId,
-        DSH_GITHUB_AUTH_CLIENT_SECRET_FILE: join(work, 'secret'),
-        DSH_GITHUB_AUTH_PUBLIC_URL: publicUrl,
-        DSH_GITHUB_AUTH_ALLOWED_USERS: 'OctoCat:1',
-        DSH_GITHUB_AUTH_WEB_URL: github.baseUrl,
-        DSH_GITHUB_AUTH_API_URL: github.baseUrl,
-      },
+      env,
       stdio: ['ignore', 'pipe', 'pipe'],
     },
   );
+};
 
 let child = spawnDsh();
 let output = '';
@@ -112,10 +118,20 @@ try {
   // Every plugin activates cleanly with no exact-route collision on "/".
   assert.doesNotMatch(output, /did not activate|duplicate exact route/u);
 
-  // Status route reports enabled.
+  // Startup log confirms the plugin is enabled, shows pinning, and never prints the secret.
+  assert.match(
+    output,
+    /github-login: enabled \(client id Iv1\.test, publicUrl https:\/\/dsh\.test, 1 allowed user, all pinned\)/u,
+  );
+  assert.doesNotMatch(output, /client-secret/u);
+
+  // Status route reports enabled on both publicHost and loopback (for container checks).
   const statusRes = await send('/auth/github/status', { host: publicHost });
   assert.equal(statusRes.status, 200);
   assert.deepEqual(JSON.parse(await statusRes.text()), { enabled: true });
+  const loopbackStatus = await send('/auth/github/status', { host: `127.0.0.1:${port}` });
+  assert.equal(loopbackStatus.status, 200);
+  assert.deepEqual(JSON.parse(await loopbackStatus.text()), { enabled: true });
 
   // Unauthenticated "/" on publicHost shows 401 with "Login with GitHub" button.
   const signIn = await send('/', nav);
@@ -294,6 +310,17 @@ try {
   const restarted = await send('/auth/github/status', { host: publicHost });
   assert.deepEqual(JSON.parse(await restarted.text()), { enabled: true });
   assert.equal((await send('/', { ...nav, cookie: activeSession })).status, 200);
+
+  // Without DSH_GITHUB_AUTH_CLIENT_ID, startup logs the inert reason and status reports false.
+  child.kill('SIGTERM');
+  await new Promise((r) => child.once('exit', r));
+  child = spawnDsh(false);
+  await boot();
+  assert.match(output, /github-login: inert \(DSH_GITHUB_AUTH_CLIENT_ID is not set\)/u);
+  assert.doesNotMatch(output, /client-secret/u);
+  const inertStatus = await send('/auth/github/status', { host: `127.0.0.1:${port}` });
+  assert.equal(inertStatus.status, 200);
+  assert.deepEqual(JSON.parse(await inertStatus.text()), { enabled: false });
 
   console.log('e2e: ok');
 } catch (error) {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { type TestContext, test } from 'node:test';
 import { isAllowed, parseAllowList, resolveConfig } from '../src/config.ts';
 import type {
   AuthenticationProvider,
@@ -311,7 +311,35 @@ const configured = () => ({
   allowedUsers: ['octocat'],
 });
 
-test('apply registers only /auth/github/status (enabled: false) when not configured', async () => {
+function captureConsole(t: TestContext) {
+  const info: string[] = [];
+  const warn: string[] = [];
+  const error: string[] = [];
+  const fmt = (...args: unknown[]) => args.map(String).join(' ');
+  t.mock.method(console, 'log', (...args: unknown[]) => {
+    info.push(fmt(...args));
+  });
+  t.mock.method(console, 'warn', (...args: unknown[]) => {
+    warn.push(fmt(...args));
+  });
+  t.mock.method(console, 'error', (...args: unknown[]) => {
+    error.push(fmt(...args));
+  });
+  return {
+    info,
+    warn,
+    error,
+    all: () => [...info, ...warn, ...error].join('\n'),
+    reset() {
+      info.length = 0;
+      warn.length = 0;
+      error.length = 0;
+    },
+  };
+}
+
+test('apply registers only /auth/github/status (enabled: false) when not configured', async (t) => {
+  const out = captureConsole(t);
   const { ctx, routes, providers, hooks, peerOptions, logger } = fakeCtx();
   const saved = process.env.DSH_GITHUB_AUTH_CLIENT_ID;
   delete process.env.DSH_GITHUB_AUTH_CLIENT_ID;
@@ -324,7 +352,9 @@ test('apply registers only /auth/github/status (enabled: false) when not configu
   assert.equal(providers.length, 0);
   assert.equal(hooks.length, 0);
   assert.equal(peerOptions.length, 0);
-  assert.match(logger.lines.join('\n'), /github-login: not configured/u);
+  const inertLine = /github-login: inert \(DSH_GITHUB_AUTH_CLIENT_ID is not set\)/u;
+  assert.match(out.info.join('\n'), inertLine);
+  assert.match(logger.lines.join('\n'), inertLine);
   const statusHandler = routes.get('/auth/github/status')?.handler;
   assert.ok(statusHandler);
   const res = await call(statusHandler, { path: '/auth/github/status' });
@@ -339,23 +369,33 @@ test('apply registers only /auth/github/status (enabled: false) when not configu
   assert.equal(postRes.headers.allow, 'GET, HEAD');
 });
 
-test('apply fails closed and logs an error when the config is invalid', async () => {
+test('apply fails closed and logs an error when the config is invalid', async (t) => {
+  const out = captureConsole(t);
   const { ctx, routes, providers, hooks, logger } = fakeCtx();
   await apply(ctx, { ...configured(), allowedUsers: [] });
   assert.deepEqual([...routes.keys()], ['/auth/github/status']);
   assert.equal(providers.length, 0);
   assert.equal(hooks.length, 0);
+  assert.match(out.error.join('\n'), /disabled, configuration is invalid: .*ALLOWED_USERS/u);
   assert.match(logger.lines.join('\n'), /disabled, configuration is invalid: .*ALLOWED_USERS/u);
+  assert.doesNotMatch(out.all(), /file-secret/u);
   const res = await call(routes.get('/auth/github/status')!.handler, {
     path: '/auth/github/status',
   });
   assert.deepEqual(JSON.parse(res.body), { enabled: false });
 });
 
-test('apply registers anonymous /auth/github/* routes, one owner provider, and the / hook (never exact /)', async () => {
+test('apply registers anonymous /auth/github/* routes, one owner provider, and the / hook (never exact /)', async (t) => {
+  const out = captureConsole(t);
   const credentials = fakeCredentials();
-  const { ctx, routes, providers, hooks, peers, peerOptions } = fakeCtx(credentials);
+  const { ctx, routes, providers, hooks, peers, peerOptions, logger } = fakeCtx(credentials);
   await apply(ctx, configured());
+  assert.match(
+    out.info.join('\n'),
+    /github-login: enabled \(client id Iv1\.test, publicUrl https:\/\/dsh\.example, 1 allowed user, 1 unpinned\)/u,
+  );
+  assert.doesNotMatch(out.all(), /file-secret/u);
+  assert.doesNotMatch(logger.lines.join('\n'), /file-secret/u);
   assert.deepEqual([...routes.keys()].sort(), [
     '/auth/github/callback',
     '/auth/github/login',
@@ -418,7 +458,8 @@ test('apply registers anonymous /auth/github/* routes, one owner provider, and t
   assert.equal(authenticate({ host: 'dsh.example', cookie: other }), otherPeer);
 });
 
-test('apply warns when publicUrl uses plain http on a non-loopback host', async () => {
+test('apply warns when publicUrl uses plain http on a non-loopback host', async (t) => {
+  const out = captureConsole(t);
   const lan = fakeCtx(fakeCredentials());
   await apply(lan.ctx, {
     ...configured(),
@@ -426,7 +467,9 @@ test('apply warns when publicUrl uses plain http on a non-loopback host', async 
     allowedUsers: ['octocat:1'],
   });
   assert.match(lan.logger.lines.join('\n'), /uses plain http:/u);
+  assert.match(out.warn.join('\n'), /uses plain http:/u);
 
+  out.reset();
   const local = fakeCtx(fakeCredentials());
   await apply(local.ctx, {
     ...configured(),
@@ -434,19 +477,47 @@ test('apply warns when publicUrl uses plain http on a non-loopback host', async 
     allowedUsers: ['octocat:1'],
   });
   assert.doesNotMatch(local.logger.lines.join('\n'), /uses plain http:/u);
+  assert.doesNotMatch(out.warn.join('\n'), /uses plain http:/u);
 });
 
-test('apply warns about allowlist entries not pinned to a GitHub account id', async () => {
+test('apply logs pinning summary at startup and warns about unpinned allowlist entries', async (t) => {
+  const out = captureConsole(t);
   const pinned = fakeCtx(fakeCredentials());
-  await apply(pinned.ctx, { ...configured(), allowedUsers: ['octocat:1'] });
+  await apply(pinned.ctx, {
+    ...configured(),
+    allowedUsers: ['octocat:1', 'hubot:2', 'monalisa:3'],
+  });
   assert.doesNotMatch(pinned.logger.lines.join('\n'), /not pinned/u);
+  assert.equal(out.warn.length, 0);
+  const allPinnedLine =
+    /github-login: enabled \(client id Iv1\.test, publicUrl https:\/\/dsh\.example, 3 allowed users, all pinned\)/u;
+  assert.match(out.info.join('\n'), allPinnedLine);
+  assert.match(pinned.logger.lines.join('\n'), allPinnedLine);
+  assert.doesNotMatch(out.all(), /file-secret/u);
 
+  out.reset();
   const unpinned = fakeCtx(fakeCredentials());
   await apply(unpinned.ctx, { ...configured(), allowedUsers: ['octocat:1', 'hubot'] });
   assert.match(unpinned.logger.lines.join('\n'), /hubot not pinned to a GitHub account id/u);
+  assert.match(out.warn.join('\n'), /hubot not pinned to a GitHub account id/u);
+  assert.match(
+    out.info.join('\n'),
+    /github-login: enabled \(client id Iv1\.test, publicUrl https:\/\/dsh\.example, 2 allowed users, 1 unpinned\)/u,
+  );
+
+  // Also logs to console when ctx.logger is absent.
+  out.reset();
+  const noCtxLogger = fakeCtx(fakeCredentials());
+  noCtxLogger.ctx.logger = undefined;
+  await apply(noCtxLogger.ctx, { ...configured(), allowedUsers: ['octocat:1'] });
+  assert.match(
+    out.info.join('\n'),
+    /github-login: enabled \(client id Iv1\.test, publicUrl https:\/\/dsh\.example, 1 allowed user, all pinned\)/u,
+  );
 });
 
-test('apply fails closed when the signing key record is corrupt', async () => {
+test('apply fails closed when the signing key record is corrupt', async (t) => {
+  const out = captureConsole(t);
   const { ctx, routes, providers, hooks, logger } = fakeCtx(
     fakeCredentials({ kind: 'grant', payload: { version: 1, secret: 'short' } }),
   );
@@ -454,10 +525,12 @@ test('apply fails closed when the signing key record is corrupt', async () => {
   assert.deepEqual([...routes.keys()], ['/auth/github/status']);
   assert.equal(providers.length, 0);
   assert.equal(hooks.length, 0);
+  assert.match(out.error.join('\n'), /cannot load the github-login\/browser-session signing key/u);
   assert.match(
     logger.lines.join('\n'),
     /cannot load the github-login\/browser-session signing key/u,
   );
+  assert.doesNotMatch(out.info.join('\n'), /github-login: enabled/u);
   const res = await call(routes.get('/auth/github/status')!.handler, {
     path: '/auth/github/status',
   });

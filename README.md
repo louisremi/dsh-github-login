@@ -112,7 +112,31 @@ Cloudflare Tunnel, etc.):
 | `GET /auth/github/login`    | Verifies `Host` matches `DSH_GITHUB_AUTH_PUBLIC_URL`, creates a PKCE verifier + `state` and keeps them in an HMAC-signed `HttpOnly; SameSite=Lax` state cookie (`__Host-dsh-github-state` with `Path=/; Secure` on `https:`, `dsh-github-state` with `Path=/auth/github` on `http:`; 10-minute TTL; no server-side table, so nobody can evict another browser's login), and `302`s to GitHub's authorize endpoint.                                                                                                                                                                                                                                         |
 | `GET /auth/github/callback` | Verifies `Host`, the state cookie's signature and age, and a constant-time `state` match against it; exchanges the code with PKCE `code_verifier`, fetches `GET /user`, revokes the GitHub access token (a failed revocation is logged; the token then lasts until it expires), checks the login (and its pinned id) against `DSH_GITHUB_AUTH_ALLOWED_USERS`, and on success sets the session cookie and answers a small same-origin page that refreshes to `/` (a `303` would carry GitHub's cross-site navigation on to `/`, which dsh's request fence refuses). Refusals clear the state cookie and return `403` with retry and `/?login=native` links. |
 | `POST /auth/github/logout`  | Verifies `Host`, revokes this session cookie in memory until its expiry and disposes its dsh Peer (ending live connections), clears `[__Host-]dsh-github-*` plus dsh's `dsh-auth-*` and `dsh-remote-*` cookies in this browser, and `303`s to `/`.                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `GET /auth/github/status`   | Always registered; returns `{ "enabled": true \| false }` for the Settings UI client half.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `GET /auth/github/status`   | Always registered (anonymous, works on both loopback and `DSH_GITHUB_AUTH_PUBLIC_URL`); returns `200` with `{ "enabled": true \| false }` (`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`). Used by the Settings UI client half and useful for unattended startup checks.                                                                                                                                                                                                                                                                                                                                                                    |
+
+## Verifying startup
+
+At startup the plugin logs one status line to stdout/stderr (never printing the
+client secret):
+- **Active:**
+  `github-login: enabled (client id Iv23li..., publicUrl https://dsh.example.com, 2 allowed users, all pinned)`
+  (or `N unpinned` when any entry in `DSH_GITHUB_AUTH_ALLOWED_USERS` omits its
+  `:id`, alongside a startup warning listing those logins).
+- **Inert (unconfigured):**
+  `github-login: inert (DSH_GITHUB_AUTH_CLIENT_ID is not set); dsh's own sign-in only`
+- **Disabled (misconfigured or corrupt signing key):**
+  `github-login: disabled, configuration is invalid: <reason>` (or signing key
+  load error on stderr).
+
+To verify without a browser, query `/auth/github/status` directly on loopback
+(inside the container, no `Host` header needed) or through the public URL:
+
+```bash
+curl -sS http://127.0.0.1:3080/auth/github/status
+# {"enabled":true}   -> plugin loaded and active
+# {"enabled":false}  -> plugin loaded, but inert or failed closed (check startup logs)
+# 404                -> plugin is not loaded in the active dsh profile
+```
 
 ## Sessions & revocation
 
